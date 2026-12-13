@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IndexedRelatedTags
 // @namespace    https://github.com/BrokenEagle/JavaScripts
-// @version      4.2
+// @version      4.3
 // @description  Uses Indexed DB for autocomplete, plus caching of other data.
 // @source       https://danbooru.donmai.us/users/23799
 // @author       BrokenEagle
@@ -50,7 +50,7 @@ const IRT = {};
 
 const PROGRAM_DATA_REGEX = new RegExp('^(rt[fcjo](' + Danbooru.categories.shorts.join('|') + ')?|wpt|tagov)-');
 
-const LOAD_REQUIRED_VARIABLES = ['window.jQuery', 'window.Danbooru', 'Danbooru.RelatedTag', 'Danbooru.Post'];
+const LOAD_REQUIRED_VARIABLES = ['window.jQuery', 'window.Danbooru', 'Danbooru.RelatedTag', 'Danbooru.TagEditor', 'Danbooru.Post'];
 const LOAD_REQUIRED_SELECTORS = ['#top', '#page'];
 
 //Setting constants
@@ -1073,7 +1073,7 @@ async function GetAllWikiPageTags(tag) {
 
 async function RelatedTagsButton(event) {
     event.preventDefault();
-    let currenttag = DanbooruProxy.RelatedTag.current_tag().trim().toLowerCase();
+    let currenttag = DanbooruProxy.TagEditor.find().currentTag;
     let category = $(event.target).data('selector');
     let query_order = GetQueryOrder();
     let promise_array = [GetRelatedTags(currenttag, category, query_order)];
@@ -1106,7 +1106,7 @@ async function RelatedTagsButton(event) {
 
 async function WikiPageButton(event) {
     event.preventDefault();
-    let currenttag = DanbooruProxy.RelatedTag.current_tag().trim().toLowerCase();
+    let currenttag = DanbooruProxy.TagEditor.find().currentTag;
     let wiki_result = await GetAllWikiPageTags(currenttag);
     $('#irt-related-tags-query-container').html(RenderWikiTagQueryColumns(wiki_result.wiki_page, wiki_result.other_wikis));
     UpdateSelected();
@@ -1115,7 +1115,7 @@ async function WikiPageButton(event) {
 
 function ChecklistButton(event) {
     event.preventDefault();
-    let currenttag = DanbooruProxy.RelatedTag.current_tag().trim().toLowerCase();
+    let currenttag = DanbooruProxy.TagEditor.find().currentTag;
     let tag_array = GetChecklistTagsArray(currenttag);
     if (tag_array === null) {
         Notice.error("Corrupted data: See debug console for details.");
@@ -1272,7 +1272,7 @@ function InitializeTranslatedTags() {
 }
 
 function UpdateSelected() {
-    const current_tags = DanbooruProxy.RelatedTag.current_tags();
+    const current_tags = DanbooruProxy.TagEditor.find().tagNames;
     $('#irt-related-tags li').each((_, li) => {
         const tag_name = $(li).find('a').attr('data-tag-name');
         if (current_tags.includes(tag_name)) {
@@ -1295,12 +1295,13 @@ function ToggleTag(event) {
         event.preventDefault();
         return;
     }
-    if (category === NONEXISTENT_TAG_CATEGORY && !DanbooruProxy.RelatedTag.current_tags().includes(tag) && !confirm(`Tag "${tag}" does not exist. Continue?`)) {
+    let current_tags = DanbooruProxy.TagEditor.find().tagNames;
+    if (category === NONEXISTENT_TAG_CATEGORY && !current_tags.includes(tag) && !confirm(`Tag "${tag}" does not exist. Continue?`)) {
         event.preventDefault();
         return;
     }
     let old_value = $field.val();
-    if (DanbooruProxy.RelatedTag.current_tags().includes(tag)) {
+    if (current_tags.includes(tag)) {
         let escaped_tag = RegExp.escape(tag);
         let regex = new RegExp('(^|\\s)' + escaped_tag + '($|\\s)', 'gi');
         let updated_value = old_value.replace(regex, '$1$2');
