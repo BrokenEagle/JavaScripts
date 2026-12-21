@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         New Pixiv Image Searches and Stuff
-// @version      2.3
+// @version      2.3A
 // @description  Searches Danbooru database for artwork IDs, adds image search links.
 // @match        *://www.pixiv.net/*
 // @downloadURL  https://raw.githubusercontent.com/BrokenEagle/JavaScripts/master/New_Pixiv_Image_Searches_and_Stuff.user.js
@@ -50,6 +50,10 @@ const PROGRAM_NAME = 'NPISAS';
 const PROGRAM_SHORTCUT = 'npisas';
 const DANBOORU_TOPIC_ID = null;
 const GITHUB_WIKI_PAGE = 'https://github.com/BrokenEagle/JavaScripts/wiki/New-Pixiv-Image-Searches-and-Stuff';
+
+/****OTHER****/
+
+const DOWNBOORU = false;
 
 /****Library updates****/
 
@@ -499,6 +503,14 @@ div.npisas-preview-container {
 }
 div.npisas-preview-image {
     height: 300px;
+    width: 300px;
+}
+img.npisas-image-portrait {
+    height: 300px;
+    width: auto;
+}
+img.npisas-image-landscape {
+    height: auto;
     width: 300px;
 }
 div.npisas-preview-info {
@@ -1546,7 +1558,9 @@ const PREVIEW_CONTAINER_TEMPLATE = Template.normalizeHTML({template: true})`
     <div class="npisas-preview-image npisas-flex-center">
         <a href="${'original'}" onclick="return false">
             <img
-                style="width: ${'width'}; height: ${'height'};"
+                width="${'width'}"
+                height="${'height'}"
+                class="npisas-image-${'orientation'}"
                 alt="image #${'index'}"
                 ${'src_attr'}
                 >
@@ -2613,15 +2627,24 @@ function IntervalNetworkHandler () {
             const params = NETWORK_REQUEST_DICT[type].params(items);
             const data_key = NETWORK_REQUEST_DICT[type].data_key;
             const controller = NETWORK_REQUEST_DICT[type].controller || type;
-            Danbooru.query(controller, params, {default_val: [], domain: NPISAS.domain}).then((data_items) => {
+            if (!DOWNBOORU) {
+                Danbooru.query(controller, params, {default_val: [], domain: NPISAS.domain}).then((data_items) => {
+                    for (let i = 0; i < requests.length; i++) {
+                        let request = requests[i];
+                        let request_data = data_items.filter((data) => request.item.includes(data[data_key]));
+                        request.deferred.resolve(request_data);
+                        request.data = request_data;
+                        Debug.recordTimeEnd(request.request_key, 'Network-queue');
+                    }
+                });
+            } else {
                 for (let i = 0; i < requests.length; i++) {
                     let request = requests[i];
-                    let request_data = data_items.filter((data) => request.item.includes(data[data_key]));
-                    request.deferred.resolve(request_data);
-                    request.data = request_data;
+                    request.deferred.resolve([]);
+                    request.data = [];
                     Debug.recordTimeEnd(request.request_key, 'Network-queue');
                 }
-            });
+            }
         }
     }
     let pixiv_requests = QUEUED_NETWORK_REQUESTS.filter((request) => request.server === 'pixiv');
@@ -2778,7 +2801,7 @@ function PromptPostIDs(artwork_id, message, save_post_ids, index) {
             printer.log("Confirmed IDs:", confirmed_post_ids);
             if (!Utility.arrayEquals(confirmed_post_ids, image_post_ids)) {
                 local.merge(confirmed_post_ids, index);
-                Storage.saveData('local-' + artwork_id, {value: local.data, expires: 0}, {database: Storage.pixivstorage});
+                SaveLocalResult(artwork_id, local.data);
             }
         }
     }
@@ -2945,13 +2968,14 @@ function RenderPreviewsDialog(artwork_id, user_id, image_url, queried) {
 }
 
 function RenderPreviewContainer(url_data, source, index) {
-    let [width, height] = url_data.width > url_data.height ? ['300px', 'auto'] : ['auto', '300px'];
+    let orientation = url_data.width > url_data.height ? 'landscape' : 'portrait';
     return PREVIEW_CONTAINER_TEMPLATE({
         original: url_data.urls.original,
         regular: url_data.urls.regular,
         small: url_data.urls.small,
-        width,
-        height,
+        width: url_data.width,
+        height: url_data.height,
+        orientation,
         index,
         src_attr: (source ? `src="${source}"` : ""),
     });
@@ -3819,16 +3843,19 @@ async function GetDanbooruResult(artwork_id) {
     let storage_data = await QueueStorageRequest('check', 'danbooru-' + artwork_id, null, 'pixiv');
     if (!storage_data) {
         let network_posts = await QueueNetworkRequest('artworks', [artwork_id], 'danbooru');
+        var value, delay;
         if (network_posts.length) {
             let mapped_posts = network_posts.map(MapPost);
             SavePosts(mapped_posts);
             SavePostUsers(mapped_posts);
-            GetDanbooruResult.memoized[artwork_id] = {value: DanbooruSource.map(mapped_posts), expires: Utility.getExpires(FOUND_ARTWORK_EXPIRES)};
+            value = DanbooruSource.map(mapped_posts);
+            delay = FOUND_ARTWORK_EXPIRES;
         } else {
-            GetDanbooruResult.memoized[artwork_id] = {value: [], expires: Utility.getExpires(MISSING_ARTWORK_EXPIRES)};
+            value = [];
+            delay = MISSING_ARTWORK_EXPIRES;
         }
-        SaveData('danbooru-' + artwork_id, GetDanbooruResult.memoized[artwork_id], 'pixiv');
-        printer.log(artwork_id, GetDanbooruResult.memoized[artwork_id]);
+        SaveDanbooruResult(artwork_id, value, delay);
+        printer.log(artwork_id, value, delay);
     } else {
         GetDanbooruResult.memoized[artwork_id] = storage_data;
     }
@@ -3840,13 +3867,23 @@ async function GetLocalResult(artwork_id) {
     GetLocalResult.memoized ??= {};
     let storage_data = await QueueStorageRequest('check', 'local-' + artwork_id, null, 'pixiv');
     if (!storage_data) {
-        GetLocalResult.memoized[artwork_id] = {value: [], expires: 0};
-        SaveData('local-' + artwork_id, GetLocalResult.memoized[artwork_id], 'pixiv');
-        printer.log(artwork_id, GetLocalResult.memoized[artwork_id]);
+        SaveLocalResult(artwork_id, []);
     } else {
         GetLocalResult.memoized[artwork_id] = storage_data;
     }
     return new LocalSource(GetLocalResult.memoized[artwork_id].value);
+}
+
+function SaveDanbooruResult(artwork_id, value, delay) {
+    let expires = Utility.getExpires(delay);
+    Storage.saveData('danbooru-' + artwork_id, {value, expires}, {database: Storage.pixivstorage});
+    GetDanbooruResult.memoized[artwork_id] = {value, expires};
+}
+
+function SaveLocalResult(artwork_id, value) {
+    let expires = (value.length > 0 ? 0 : Utility.one_hour);
+    Storage.saveData('local-' + artwork_id, {value, expires}, {database: Storage.pixivstorage});
+    GetLocalResult.memoized[artwork_id] = {value, expires};
 }
 
 //Network functions
@@ -3905,7 +3942,7 @@ async function CheckSimilar(artwork_id, image_url, index) {
         local = GetSessionLocalResult(artwork_id);
         if (Utility.arrayHasDifference(iqdb_post_ids, local.index_post_ids(index))) {
             local.merge(iqdb_post_ids, index);
-            Storage.saveData('local-' + artwork_id, {value: local.data, expires: 0}, {database: Storage.pixivstorage});
+            SaveLocalResult(artwork_id, local.data);
         }
     }
     let danbooru = GetSessionDanbooruResult(artwork_id);
@@ -3914,7 +3951,7 @@ async function CheckSimilar(artwork_id, image_url, index) {
         let initial_size = danbooru.data.length;
         danbooru.merge(danbooru_results);
         if (danbooru.data.length !== initial_size) {
-            Storage.saveData('danbooru-' + artwork_id, {value: danbooru.data, expires: Utility.getExpires(FOUND_ARTWORK_EXPIRES)}, {database: Storage.pixivstorage});
+            SaveDanbooruResult(artwork_id, danbooru.data, FOUND_ARTWORK_EXPIRES);
         } else {
             danbooru = null;
         }
@@ -3923,17 +3960,19 @@ async function CheckSimilar(artwork_id, image_url, index) {
 }
 
 async function CheckPixivID(artwork_id) {
-    let data = await Danbooru.queryPageItems('posts', 100, {url_addons: {tags: 'status:any pixiv_id:' + artwork_id, only: POST_FIELDS}, domain: NPISAS.domain, notify: true});
-    var danbooru;
+    var data = [], danbooru;
+    if (!DOWNBOORU) {
+        data = await Danbooru.queryPageItems('posts', 100, {url_addons: {tags: 'status:any pixiv_id:' + artwork_id, only: POST_FIELDS}, domain: NPISAS.domain, notify: true});
+    }
     if (data.length > 0) {
         let mapped_posts = data.map(MapPost);
         SavePosts(mapped_posts);
         SavePostUsers(mapped_posts);
         danbooru = new DanbooruSource(mapped_posts, 'post');
-        Storage.saveData('danbooru-' + artwork_id, {value: danbooru.data, expires: Utility.getExpires(FOUND_ARTWORK_EXPIRES)}, {database: Storage.pixivstorage});
+        SaveDanbooruResult(artwork_id, danbooru.data, FOUND_ARTWORK_EXPIRES);
     } else {
         danbooru = new DanbooruSource([]);
-        Storage.saveData('danbooru-' + artwork_id, {value: danbooru.data, expires: Utility.getExpires(MISSING_ARTWORK_EXPIRES)}, {database: Storage.pixivstorage});
+        SaveDanbooruResult(artwork_id, danbooru.data, MISSING_ARTWORK_EXPIRES);
     }
     return danbooru;
 }
@@ -3947,8 +3986,11 @@ async function CheckIQDB(image_url) {
     };
     let danbooru_results = [];
     let local_results = [];
+    let iqdb_results = [];
     let image_info = GetImageURLInfo(image_url);
-    let iqdb_results = await Danbooru.query('iqdb_queries', params, {default_val: [], domain: NPISAS.domain, notify: true});
+    if (!DOWNBOORU) {
+        iqdb_results = await Danbooru.query('iqdb_queries', params, {default_val: [], domain: NPISAS.domain, notify: true});
+    }
     let valid_results = iqdb_results.filter((result) => (result.post !== undefined && result.post.id !== undefined));
     let filter_results = valid_results.filter((result) => (parseFloat(result.score) >= NPISAS.similarity_cutoff));
     if (filter_results.length) {
@@ -4041,11 +4083,12 @@ function GetPreviewPreload(event) {
     let $dialog = $previews.closest('.npisas-illust-previews');
     let $content = $dialog.closest('.ui-dialog-content');
     let $window = $content.closest('.npisas-dialog');
+    let user_id = (['tags', 'tag_works', 'search'].includes(NPISAS.page) ? $dialog.data('user-id') : NPISAS.user_id);
     let artwork_id = $dialog.data('artwork-id');
     let $menu = $(`.npisas-artwork-menu[data-artwork-id="${artwork_id}"]`);
     let dialog = $content.dialog('instance');
     let {original: original_url, regular: regular_url, small: small_url, index} = $container.data();
-    return {$link, $container, $previews, $dialog, $content, $window, $menu, artwork_id, dialog, original_url, regular_url, small_url, index};
+    return {$link, $container, $previews, $dialog, $content, $window, $menu, user_id, artwork_id, dialog, original_url, regular_url, small_url, index};
 }
 
 function GetDialogPreload(event) {
@@ -4229,7 +4272,7 @@ function MenuUploadAlternate(event) {
 }
 
 function MenuDownloadControl(event) {
-    let {$link, artwork_id, image_url, image_count, user_id} = GetMenuPreload(event);
+    let {$link, user_id, artwork_id, image_url, image_count} = GetMenuPreload(event);
     if (event.ctrlKey) {
         if (image_count === 1 && $link.find('a[href]').length === 0) {
             $link.addClass('npisas-active');
@@ -4246,7 +4289,7 @@ function MenuDownloadControl(event) {
         ShowPreviewsDialog(artwork_id, image_count, image_url, user_id, 'download');
     } else if (!NPISAS.confirm_download || confirm("Download all?")) {
         $link.addClass('npisas-active');
-        DownloadAll(artwork_id, image_url).then((page_data) => {
+        DownloadAll(user_id, artwork_id, image_url).then((page_data) => {
             if (page_data) {
                 UpdateDownloadLink(artwork_id, page_data);
             }
@@ -4257,10 +4300,10 @@ function MenuDownloadControl(event) {
 
 function MenuDownloadAlternate(event) {
     if (event.ctrlKey) return;
-    let {$link, artwork_id, image_url} = GetMenuPreload(event);
+    let {$link, user_id, artwork_id, image_url} = GetMenuPreload(event);
     if (!NPISAS.confirm_download || confirm("Download all?")) {
         $link.addClass('npisas-active');
-        DownloadAll(artwork_id, image_url).then((page_data) => {
+        DownloadAll(user_id, artwork_id, image_url).then((page_data) => {
             if (page_data) {
                 UpdateDownloadLink(artwork_id, page_data);
             }
@@ -4327,9 +4370,9 @@ function PreviewSearchControl(event) {
 
 function PreviewDownloadControl(event) {
     if (event.ctrlKey) return;
-    let {$link, original_url} = GetPreviewPreload(event);
+    let {$link, original_url, user_id} = GetPreviewPreload(event);
     let image_info = GetImageURLInfo(original_url);
-    let download_file = `${image_info.id}_p${image_info.order}.${image_info.ext}`;
+    let download_file = `pxuser_${user_id}--${image_info.id}_p${image_info.order}.${image_info.ext}`;
     $link.addClass('npisas-active');
     DownloadMediaFile(original_url, download_file, image_info.ext).then(() => {
         $link.removeClass('npisas-active');
@@ -4374,9 +4417,9 @@ function DialogUploadArtwork(event) {
 }
 
 function DialogDownloadAll(event) {
-    let {$button, artwork_id, $menu} = GetDialogPreload(event);
+    let {$button, user_id, artwork_id, $menu} = GetDialogPreload(event);
     $button.addClass('ui-state-active').attr('disabled', 'disabled');
-    DownloadAll(artwork_id).then((page_data) => {
+    DownloadAll(user_id, artwork_id).then((page_data) => {
         $button.removeClass('ui-state-active').attr('disabled', null);
         if (page_data) {
             UpdateDownloadLink(artwork_id, page_data);
@@ -4404,13 +4447,13 @@ function DialogReloadInfo(event) {
     });
 }
 
-async function DownloadAll(artwork_id, image_url) {
+async function DownloadAll(user_id, artwork_id, image_url) {
     let data = await GetIllustUrls(artwork_id, image_url);
     if (data) {
         for (let i = 0; i < data.page.length; i++) {
             let original_url = data.page[i].urls.original;
             let image_info = GetImageURLInfo(original_url);
-            let download_file = `${image_info.id}_p${image_info.order}.${image_info.ext}`;
+            let download_file = `pxuser_${user_id}--${image_info.id}_p${image_info.order}.${image_info.ext}`;
             await DownloadMediaFile(original_url, download_file, image_info.ext);
         }
     }
@@ -4418,7 +4461,6 @@ async function DownloadAll(artwork_id, image_url) {
 }
 
 function PreviewLoadSize(event) {
-    console.log('PreviewLoadSize', event);
     let {$link, original_url} = GetPreviewPreload(event);
     if ($link.hasClass('npisas-initial')) {
         InitializeInfoSize($link, original_url, true);
@@ -4440,6 +4482,35 @@ function PreviewLoadSize(event) {
     }
 }
 
+function GetImageSize(image_url) {
+    let p = Utility.createPromise();
+    let ajax_options = {
+        beforeSend (request) {
+            request.setRequestHeader('referer', 'https://www.pixiv.net/');
+            request.setRequestHeader('Range', 'bytes=0-0');
+        },
+    };
+    Network.get(image_url, {ajax_options}).then(
+        //Success
+        (data, _, response) => {
+            var total_length = true;
+            if (response.status === 206) {
+                const content_range = response.getResponseHeader('Content-Range');
+                total_length = parseInt(content_range.split('/').pop(), 10);
+            } else if (response.status === 200) {
+                const length = response.getResponseHeader('Content-Length');
+                total_length = length ? parseInt(length, 10) : null;
+            }
+            p.resolve(total_length);
+        },
+        //Failure
+        (_) => {
+            p.resolve(false);
+        },
+    );
+    return p.promise;
+}
+
 function PopupMediaArtworkImage(event) {
     let $container = $(event.currentTarget).closest('.npisas-preview-container');
     let {original, regular} = $container.data();
@@ -4455,20 +4526,30 @@ function PopupMediaArtworkImage(event) {
 }
 
 function LoadPreviewImages(event) {
-    let rows = Math.round(event.currentTarget.scrollTop / 360) + 3;
+    let preview_section = event.currentTarget;
+    let rows = Math.round(preview_section.scrollTop / 360) + 3;
+    if (rows === preview_section._lastRows) return;
+    preview_section._lastRows = rows;
     let load_images = rows * 2;
-    let $images = $('img', event.currentTarget);
-    $images.each((i, image) => {
-        let $img_container = $(image).closest('.npisas-preview-container');
-        let {small, original} = $img_container.data();
-        if (i < load_images && !image.src) {
-            $(image).attr('src', small);
-            InitializeInfoSize($img_container.find('.npisas-image-size'), original);
-        }
-    });
+    let $images = $('img', preview_section);
+    var process_dict = {};
+    const url_dict = new Map();
+    const info_dict = new Map();
     if (load_images >= $images.length) {
-        $(event.currentTarget).closest('.npisas-dialog').find('.npisas-preview-section').off('scroll.npisas');
+        $(preview_section).closest('.npisas-dialog').find('.npisas-preview-section').off('scroll.npisas');
     }
+    $images.each((i, image) => {
+        if (i >= load_images || image.src) return;
+        const $container = $(image).closest('.npisas-preview-container');
+        info_dict.set(image, $container.find('.npisas-image-size'));
+        url_dict.set(image, $container.data());
+    });
+    $images.each((i, image) => {
+        if (i >= load_images || image.src) return;
+        const { small, original } = url_dict.get(image);
+        image.src = small;
+        InitializeInfoSize(info_dict.get(image), original);
+    });
 }
 
 function CheckViews(entries, observer) {
@@ -4692,10 +4773,19 @@ function PageNavigation(pagetype) {
     NPISAS.page_key = page_key;
     ['user_id', 'type', 'tag', 'artwork_id'].forEach((key) => {delete NPISAS[key];});
     switch (NPISAS.page) {
+        case 'tags':
+        case 'tag_works':
+        case 'search':
+            printer.log(`Search pages [${NPISAS.page}]:`);
+            NPISAS.type = NPISAS.page_match.type;
+            NPISAS.tag = NPISAS.page_match.tag;
+            $(document).off('scroll.npisas.check_menu');
+            break;
         case 'user':
-        case 'illusts':
-        case 'tagillusts':
+        case 'user_works':
+        case 'user_tag_works':
         case 'bookmarks':
+        case 'tag_bookmarks':
             printer.log(`User pages [${NPISAS.page}]:`, page_id);
             NPISAS.user_id = page_id;
             NPISAS.type = NPISAS.page_match.type;
@@ -5147,7 +5237,7 @@ Network.wait_interval = Utility.one_second;
 
 Danbooru.max_read_requests = 10;
 
-Load.exportData({other_data: {jQuery, validate, SAVED_STORAGE_REQUESTS, SAVED_NETWORK_REQUESTS, HANDLED_MEDIA, PAGE_ATTRIBUTES}});
+Load.exportData({other_data: {jQuery, validate, SAVED_STORAGE_REQUESTS, SAVED_NETWORK_REQUESTS, HANDLED_MEDIA, PAGE_ATTRIBUTES, GetImageSize}});
 Load.exportFuncs({debug_list: [CheckPixivID, GetImageURLInfo]});
 
 /****Execution start****/

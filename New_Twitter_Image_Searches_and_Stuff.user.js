@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         New Twitter Image Searches and Stuff
 // @namespace    https://github.com/BrokenEagle/JavaScripts
-// @version      12.3
+// @version      12.6
 // @description  Searches Danbooru database for tweet IDs, adds image search links.
 // @source       https://danbooru.donmai.us/users/23799
 // @author       BrokenEagle
@@ -78,6 +78,8 @@ const PROGRAM_DEFAULT_VALUES = {
     colors_checked: false,
     page_locked: false,
     import_is_running: false,
+    user_timeline: false,
+    update_rate: false,
     seen_tweet: new Set(),
     no_confirm: new Set(),
     search_running: new Set(),
@@ -187,6 +189,11 @@ const SETTINGS_CONFIG = {
         validate: (data) => Menu.validateCheckboxRadio(data, 'radio', JSPLib.domains),
         hint: "Select which subdomain of Danbooru to query from. <b>Note:</b> The chosen subdomain must be logged into or the script will fail to work."
     },
+    bypass_tweet_database: {
+        reset: false,
+        validate: Utility.isBoolean,
+        hint: "Removes the need for the Tweet database file. Starts querying post versions at the point where this setting is enabled."
+    },
     auto_unhide_tweets_enabled: {
         reset: false,
         validate: Utility.isBoolean,
@@ -227,8 +234,13 @@ const SETTINGS_CONFIG = {
         validate: Utility.isBoolean,
         hint: "Displays the number of available sauce in the side menu."
     },
+    display_rate_limit: {
+        reset: false,
+        validate: Utility.isBoolean,
+        hint: "Displays the rate limit of the current endpoint."
+    },
     display_network_errors: {
-        reset: true,
+        reset: false,
         validate: Utility.isBoolean,
         hint: "Displays network error count and controls in the side menu."
     },
@@ -251,6 +263,12 @@ const SETTINGS_CONFIG = {
         reset: false,
         validate: Utility.isBoolean,
         hint: "Uses an alternate API endpoint (media timline) to query multiple tweets. <b>Note:</b> This endpoint retrieves more tweets than needed, which will count towards the tweets viewed limit."
+    },
+    install_xmlhttprequest_hook: {
+        display: "Install XMLHttpRequest hook",
+        reset: false,
+        validate: Utility.isBoolean,
+        hint: "Hooks the XMLHttpRequest window function to capture the API DATA from Twitter. Can be used to avoid having to make API requests to Twitter. <b>Note:</b> This is only available if the <code>window</code> environment is available from your userscript manager."
     },
     advanced_tooltips_enabled: {
         reset: true,
@@ -449,6 +467,7 @@ const PROGRAM_CSS = Template.normalizeCSS()`
 #ntisas-install {
     color: #0073ff;
 }
+#ntisas-load-artist a,
 #ntisas-similar-toggle a,
 #ntisas-current-records,
 #ntisas-error-messages,
@@ -585,6 +604,7 @@ const PROGRAM_CSS = Template.normalizeCSS()`
     justify-content: center;
     align-items: center;
     width: 100%;
+    min-width: 0;
 }
 [ntisas-tweet=main] .ntisas-link-menu {
     font-size: 1.1em;
@@ -664,37 +684,62 @@ const PROGRAM_CSS = Template.normalizeCSS()`
 .ntisas-media-tweet .ntisas-media-icon {
     display: flex;
     width: 35px;
-    height: 20px;
     border-radius: 25px;
     background-color: white;
     border: 1px solid black;
+}
+.ntisas-single-media .ntisas-media-icon {
+    width: 70px;
+}
+.ntisas-multi-media .ntisas-media-icon {
+    width: 35px;
 }
 .ntisas-media-tweet .ntisas-media-icon:hover {
     box-shadow: 0 0 0 2px;
 }
 .ntisas-media-tweet .ntisas-media-icon-section {
     display: flex;
-    width: 50%;
     height: 100%;
     font-family: monospace;
     font-weight: bold;
     justify-content: center;
     align-items: center;
+    cursor: pointer;
+}
+.ntisas-single-media .ntisas-media-results,
+.ntisas-single-media .ntisas-media-counter {
+    width: 25%;
+}
+.ntisas-single-media .ntisas-query-control {
+    width: 50%;
+}
+.ntisas-multi-media .ntisas-media-icon-section {
+    width: 50%;
 }
 .ntisas-media-tweet .ntisas-media-results {
     border-radius: 25px 0 0 25px;
     color: white;
+}
+.ntisas-media-tweet .ntisas-media-counter {
+    background-color: white;
+    color: black;
+}
+.ntisas-multi-media .ntisas-media-counter {
+    border-radius: 0 25px 25px 0;
+}
+.ntisas-single-media .ntisas-query-control {
+    border-radius: 0 25px 25px 0;
+    background-color: black;
+    color: white;
+}
+.ntisas-single-media .ntisas-query-control.ntisas-active {
+    background-color: blue;
 }
 .ntisas-media-tweet .ntisas-media-match {
     background-color: green;
 }
 .ntisas-media-tweet .ntisas-media-nomatch {
     background-color: grey;
-}
-.ntisas-media-tweet .ntisas-media-counter {
-    border-radius: 0 25px 25px 0;
-    background-color: white;
-    color: black;
 }
 .ntisas-show-views .ntisas-media-tweet .ntisas-media-view-icon {
     position: absolute;
@@ -711,6 +756,8 @@ const PROGRAM_CSS = Template.normalizeCSS()`
     display: flex;
     flex-wrap: wrap;
     margin: 15px;
+    max-height: 500px;
+    overflow-y: auto;
 }
 .ntisas-media-menu .ntisas-media-images .ntisas-media-image,
 .ntisas-media-menu .ntisas-media-images .ntisas-media-video {
@@ -1529,7 +1576,7 @@ const SIDE_MENU = Template.normalizeHTML()`
         <div id="ntisas-menu-info" data-selector="info" style="display:none">
             <table>
                 <tbody>
-                <tr>
+                <tr id="ntisas-database-version-row">
                     <td><span id="ntisas-version-header" class="ntisas-narrow-text">Database version:</span></td>
                     <td><span id="ntisas-database-link"></span></td>
                     <td>(<span id="ntisas-database-help"></span>)</td>
@@ -1564,6 +1611,21 @@ const SIDE_MENU = Template.normalizeHTML()`
                     <td><span id="ntisas-available-sauce">N/A</span></td>
                     <td>(%SAUCEHELP%)</td>
                 </tr>
+                <tr data-setting="display_rate_limit">
+                    <td><span>Rate remaining:</span></td>
+                    <td><a id="ntisas-rate-remaining">...</a></td>
+                    <td>(%RATE_REMAINING_HELP%)</td>
+                </tr>
+                <tr data-setting="display_rate_limit">
+                    <td><span>Rate maximum:</span></td>
+                    <td><a id="ntisas-rate-maximum">...</a></td>
+                    <td>(%RATE_MAXIMUM_HELP%)</td>
+                </tr>
+                <tr data-setting="display_rate_limit">
+                    <td><span>Rate reset:</span></td>
+                    <td><a id="ntisas-rate-reset">...</a></td>
+                    <td>(%RATE_RESET_HELP%)</td>
+                </tr>
                 <tr data-setting="display_network_errors">
                     <td><span>Network errors:</span></td>
                     <td><a id="ntisas-error-messages">%ERRORMESSAGES%</a></td>
@@ -1575,6 +1637,11 @@ const SIDE_MENU = Template.normalizeHTML()`
         <div id="ntisas-menu-controls" data-selector="controls" style="display:none">
             <table>
                 <tbody>
+                <tr data-control="load-artist" %LOAD_ARTIST_DISPLAY%>
+                    <td><span>Load artist:</span></td>
+                    <td>%LOAD_ARTIST%</td>
+                    <td>(%LOAD_ARTIST_HELP%)</td>
+                </tr>
                 <tr>
                     <td><span>Search source:</span></td>
                     <td>%SIMILAR_SOURCE%</td>
@@ -1724,6 +1791,11 @@ const SELECTION_CONTROLS = Template.normalizeHTML()`
     </div>
 </div>`;
 
+const LOAD_ARTIST_HTML = Template.normalizeHTML()`
+<span id="ntisas-load-artist">
+    <a class="ntisas-expanded-link">Query</a>
+</span>`;
+
 const SIMILAR_SOURCE_HTML = Template.normalizeHTML()`
 <span id="ntisas-similar-toggle">
     <a id="ntisas-danbooru-similar-source" class="ntisas-expanded-link">Danbooru</a>
@@ -1773,8 +1845,9 @@ const STATUS_MARKER = Template.normalizeHTML()`
     <span class="ntisas-view-info ntisas-narrow-text" style="display: none;"></span>
 </span>`;
 
-const MEDIA_RESULTS_ICON = '<div class="ntisas-media-results ntisas-media-icon-section %s">%s</div>';
-const MEDIA_COUNTER_ICON = '<div class="ntisas-media-counter ntisas-media-icon-section">%s</div>';
+const MEDIA_RESULTS_ICON = '<div class="ntisas-media-results ntisas-preview-menu ntisas-media-icon-section %s">%s</div>';
+const MEDIA_COUNTER_ICON = '<div class="ntisas-media-counter ntisas-preview-menu ntisas-media-icon-section">%s</div>';
+const MEDIA_QUERY_ICON = '<div class="ntisas-query-control ntisas-preview-query ntisas-media-icon-section">Q</div>';
 const MEDIA_VIDEO_ICON = '<div class="ntisas-video-icon"><svg viewBox="0 0 60 61" aria-hidden="true" class="r-uvuy5l r-cfp7ip"><g><circle cx="30" cy="30.4219" fill="#333333" opacity="0.6" r="30"></circle><path d="M22.2275 17.1971V43.6465L43.0304 30.4218L22.2275 17.1971Z" fill="white"></path></g></svg></div>';
 
 const PROFILE_USER_ID = '<b>User ID&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; - %s</b>';
@@ -1798,6 +1871,7 @@ const UPDATE_RECORDS_HELP = "L-Click to update records to current.";
 const MUST_INSTALL_HELP = "The database must be installed before the script is fully functional.";
 const REFRESH_RECORDS_HELP = "L-Click to refresh record count.";
 const AVAILABLE_SAUCE_HELP = "Shows the number of API requests remaining.\nOnly shown after use of the Sauce link.\nResults are kept for only 1 hour.";
+const LOAD_ARTIST_HELP = "L-Click to query Danbooru for an artist's Twitter posts.";
 const SIMILAR_SOURCE_HELP = "L-Click to switch the source for the similar search. (Shortcut: Alt+Q)";
 const CONFIRM_UPLOAD_HELP = "L-click to turn on/off confirmation for uploading the full tweet, when done from the tweet menu.";
 const CONFIRM_DOWNLOAD_HELP = "L-click to turn on/off confirmation for downloading all media, when done from the tweet menu.";
@@ -1946,7 +2020,10 @@ ${TWITTER_HOST}
 /
 (?<account>${TWITTER_ACCOUNT})
 /media
-${QUERY_END}
+(?:\?filter=
+(?<filter>photo)
+|
+$)
 `;
 
 const LIKES_PAGE_REGEX = Template.verboseRegex('i')`
@@ -1962,6 +2039,14 @@ ${TWITTER_HOST}
 /
 (?<account>${TWITTER_ACCOUNT})
 /with_replies
+${QUERY_END}
+`;
+
+const REPOSTS_PAGE_REGEX = Template.verboseRegex('i')`
+${TWITTER_HOST}
+/
+(?<account>${TWITTER_ACCOUNT})
+/reposts
 ${QUERY_END}
 `;
 
@@ -2059,11 +2144,22 @@ settings/display
 ${QUERY_END}
 `;
 
+const HISTORY_PAGE_REGEX = Template.verboseRegex('i')`
+${TWITTER_HOST}
+/
+i/history
+(?:/
+(?<likes>likes)
+)?
+${QUERY_END}
+`;
+
 const PAGE_REGEXES = {
     main: MAIN_PAGE_REGEX,
     media: MEDIA_PAGE_REGEX,
     likes: LIKES_PAGE_REGEX,
     replies: REPLIES_PAGE_REGEX,
+    reposts: REPOSTS_PAGE_REGEX,
     search: SEARCH_PAGE_REGEX,
     quotes: QUOTES_PAGE_REGEX,
     tweet: TWEET_PAGE_REGEX,
@@ -2075,6 +2171,7 @@ const PAGE_REGEXES = {
     events: EVENTS_PAGE_REGEX,
     topics: TOPICS_PAGE_REGEX,
     display: DISPLAY_PAGE_REGEX,
+    history: HISTORY_PAGE_REGEX
 };
 
 //Network constants
@@ -2324,7 +2421,7 @@ const TWITTER_COLORS = {
     },
 };
 
-const STREAMING_PAGES = ['home', 'main', 'likes', 'replies', 'quotes', 'media', 'list', 'search', 'hashtag', 'events', 'topics'];
+const STREAMING_PAGES = ['home', 'main', 'likes', 'replies', 'reposts', 'quotes', 'media', 'list', 'search', 'hashtag', 'events', 'topics', 'history'];
 const SHOWN_MENU_PAGES = Utility.concat(STREAMING_PAGES, ['tweet', 'web_tweet']);
 
 const GOLD_LEVEL = 30;
@@ -2504,7 +2601,7 @@ function ValidateEntry(key, entry) {
     if (key.match(/^user-\d+/)) {
         return ValidateTypeEntry(key, entry, 'hash', USER_CONSTRAINTS);
     }
-    if (key.match(/^view-/) || key.match(/^((main|media|likes|replies)-stream|user)-view-/)) {
+    if (key.match(/^view-/) || key.match(/^((main|media|reposts|replies)-stream|user)-view-/)) {
         return ValidateTypeEntry(key, entry, 'hash', VIEW_CONSTRAINTS);
     }
     if (key.match(/^twuser-/)) {
@@ -2519,7 +2616,7 @@ function ValidateEntry(key, entry) {
     if (key === 'ntisas-available-sauce') {
         return Validate.validateHashEntries(key, entry, SAUCE_CONSTRAINTS);
     }
-    printer.warn("Bad key!");
+    printer.warn("Bad key", key, entry);
     return false;
 }
 
@@ -3042,7 +3139,7 @@ function UnhideTweets() {
 }
 
 function UpdateRanges(tweet_ids) {
-    if (Utility.isArray(tweet_ids)) {
+    if (Utility.isArray(tweet_ids) || tweet_ids?.constructor.name === 'Set') {
         let bigint_tweet_ids = tweet_ids.map((tweet_id) => BigInt(tweet_id));
         let max_id = BigIntMax(...bigint_tweet_ids);
         let min_id = BigIntMin(...bigint_tweet_ids);
@@ -3127,9 +3224,12 @@ async function GetMediaLinksData($tweet) {
     let image_urls = await GetImageLinks($tweet[0]);
     var videos;
     if (NTISAS.page === 'media') {
-        videos = $tweet.find('.ntisas-media-images > div').map((_, entry) => entry.classList.contains('ntisas-media-video')).toArray();
+        videos = image_urls.map(() => true);
     } else {
-        videos = $tweet.find('[ntisas-image]').map((_, entry) => $(entry).closest('[ntisas-media-type]').attr('ntisas-media-type') === 'video').toArray();
+        videos = image_urls.map((image_url) => {
+            let image_info = GetImageURLInfo(image_url);
+            return ['tweet_video_thumb', 'ext_tw_video_thumb', 'amplify_video_thumb'].includes(image_info.path);
+        });
     }
     return {image_urls, videos};
 }
@@ -3162,6 +3262,20 @@ function UpdateSideMenu(page_type, update_visibility) {
             $side_menu.hide();
         }
         UpdateSideMenu.initialized = true;
+    }
+}
+
+function UpdateRateLimit({update_rate = false, disable_rate = false} = {}) {
+    if (update_rate) {
+        $('#ntisas-rate-remaining').text(NTISAS.rate_remaining);
+        $('#ntisas-rate-maximum').text(NTISAS.rate_maximum);
+        let reset_timeval = new Date(Number(NTISAS.rate_reset) * 1000);
+        let next_reset = Utility.timeFromNow(reset_timeval.getTime());
+        let reset_time = reset_timeval.toTimeString();
+        $('#ntisas-rate-reset').html(`<span title="${reset_time}">${next_reset}</span>`);
+    }
+    if (disable_rate) {
+        $('#ntisas-menu-info [data-setting="display_rate_limit a"]').text('N/A');
     }
 }
 
@@ -3215,7 +3329,7 @@ function UpdateViewHighlights() {
     $('[role=main]')[jquery_action]('ntisas-show-views');
 }
 
-function UpdateMenuResults(tweet_id, html, is_active) {
+function UpdateMenuResults(tweet_id, html, text, is_active, results_pending) {
     let $tweet = GetTweet(tweet_id);
     let $menu_results = $tweet.find('.ntisas-menu-results');
     if (NTISAS.advanced_tooltips_enabled && tweet_id in NTISAS.qtip_anchor) {
@@ -3228,16 +3342,30 @@ function UpdateMenuResults(tweet_id, html, is_active) {
     } else {
         $tweet.find('.ntisas-menu-search').removeClass('ntisas-menu-active');
     }
+    if (ProcessMediaPage()) {
+        let $query_control = GetMediaTweet(tweet_id).find('.ntisas-query-control');
+        if (is_active) {
+            $query_control.addClass('ntisas-active').text(text);
+        } else {
+            $query_control.removeClass('ntisas-active').text(text);
+        }
+        if (results_pending) {
+            $query_control.removeClass('ntisas-preview-query');
+            $query_control.addClass('ntisas-preview-confirm');
+        } else {
+            $query_control.removeClass('ntisas-preview-confirm');
+            $query_control.addClass('ntisas-preview-query');
+        }
+    }
 }
 
 function UpdatePostIDsLink(tweet_id, post_ids) {
     let $tweet = GetTweet(tweet_id);
-    if ($tweet.length === 0) {
-        return;
-    }
-    let $link = $tweet.find('.ntisas-database-match, .ntisas-confirm-save');
-    if ($link.length && NTISAS.advanced_tooltips_enabled) {
-        $link.qtiptisas('destroy', true);
+    if ($tweet.length > 0) {
+        let $link = $tweet.find('.ntisas-database-match, .ntisas-confirm-save');
+        if ($link.length && NTISAS.advanced_tooltips_enabled) {
+            $link.qtiptisas('destroy', true);
+        }
     }
     if (post_ids.length === 0) {
         InitializeNoMatchesLinks(tweet_id);
@@ -3267,6 +3395,10 @@ function IsTweetPage() {
     return IsPageType(['tweet', 'web_tweet']);
 }
 
+function ProcessMediaPage() {
+    return NTISAS.media_timeline_enabled && IsPageType(['media']);
+}
+
 function GetPageType(page_url) {
     page_url = page_url.split('#')[0];
     for (let key in PAGE_REGEXES) {
@@ -3287,7 +3419,7 @@ function PageNavigation(pagetype) {
         ).join(',') :
         "";
     if (NTISAS.page === pagetype && NTISAS.page_key === page_key && (pagetype !== 'hashtag' || NTISAS.hashtag_search === window.location.search)) {
-        return;
+        return false;
     }
     var params;
     let account = NTISAS.page_match.groups?.account;
@@ -3295,16 +3427,20 @@ function PageNavigation(pagetype) {
     NTISAS.prev_page = NTISAS.page;
     NTISAS.page = pagetype;
     NTISAS.page_key = page_key;
+    NTISAS.user_timeline = false;
     switch (NTISAS.page) {
         case 'main':
-        case 'media':
-        case 'likes':
         case 'replies':
+        case 'media':
+            NTISAS.user_timeline = true;
+            //falls through
+        case 'likes':
+        case 'reposts':
             printer.log(`User timeline [${NTISAS.page}]:`, account);
             NTISAS.account = account;
             UpdateUserIDCallback();
             if (NTISAS.account === 'following' || NTISAS.account === 'lists') {
-                return;
+                return true;
             }
             break;
         case 'home':
@@ -3328,6 +3464,7 @@ function PageNavigation(pagetype) {
             params = Utility.parseParams(NTISAS.page_match.groups.query);
             NTISAS.queries = ParseQueries(params.q);
             NTISAS.account = ('from' in NTISAS.queries ? NTISAS.queries.from : undefined);
+            NTISAS.user_timeline = NTISAS.account !== undefined;
             NTISAS.user_id = undefined;
             NTISAS.params = Utility.parseParams(location.search);
             break;
@@ -3339,10 +3476,16 @@ function PageNavigation(pagetype) {
             NTISAS.account = NTISAS.user_id = undefined;
             break;
         case 'display':
-            printer.log("Twitter display settings");
-            return;
+        case 'photo':
+            return true;
+        case 'history':
         default:
             //Do nothing
+    }
+    if (NTISAS.user_timeline) {
+        $('#ntisas-menu-controls [data-control="load-artist"]').show();
+    } else {
+        $('#ntisas-menu-controls [data-control="load-artist"]').hide();
     }
     //Only render pages with attachment points
     if (IsPageType(STREAMING_PAGES) || IsTweetPage()) {
@@ -3363,6 +3506,7 @@ function PageNavigation(pagetype) {
             $('#ntisas-menu-selection a').on(JSPLib.event.click, SideMenuSelection);
             $('#ntisas-current-records').on(JSPLib.event.click, CurrentRecords);
             $('#ntisas-similar-toggle a').on(JSPLib.event.click, ToggleSimilarSource);
+            $('#ntisas-load-artist a').on(JSPLib.event.click, LoadArtist);
             $('#ntisas-confirm-upload-toggle a').on(JSPLib.event.click, ToggleConfirmUpload);
             $('#ntisas-confirm-download-toggle a').on(JSPLib.event.click, ToggleConfirmDownload);
             $('#ntisas-view-highlights-toggle a').on(JSPLib.event.click, ToggleViewHighlights);
@@ -3390,7 +3534,7 @@ function PageNavigation(pagetype) {
             $('#ntisas-tweet-stats-table').show();
             $('#ntisas-tweet-stats-message').hide();
         }
-        if (IsPageType(['main', 'media', 'likes', 'replies'])) {
+        if (IsPageType(['main', 'media', 'likes', 'replies', 'reposts'])) {
             if (NTISAS.display_user_id || NTISAS.display_profile_views) {
                 InitializeProfileTimeline();
             }
@@ -3413,6 +3557,7 @@ function PageNavigation(pagetype) {
     if (NTISAS.prev_pagetype !== undefined) {
         UpdateViewHighlights();
     }
+    return true;
 }
 
 //Post version functions
@@ -3421,7 +3566,7 @@ function SetCheckPostvers() {
     if (Concurrency.checkTimeout('ntisas-timeout', GetPostVersionsExpiration()) || WasOverflow()) {
         clearTimeout(NTISAS.postvers_timeout);
         NTISAS.postvers_timeout = setTimeout(() => {
-            if (NTISAS.database_info && Concurrency.reserveSemaphore('postvers')) {
+            if ((NTISAS.database_info || NTISAS.bypass_tweet_database) && Concurrency.reserveSemaphore('postvers')) {
                 CheckPostvers();
             }
         }, POST_VERSIONS_CALLBACK);
@@ -3437,10 +3582,10 @@ async function GetAllCurrentRecords() {
         }
         clearTimeout(NTISAS.postvers_timeout);
         if (Concurrency.reserveSemaphore('postvers')) {
-            Notice.notice(`Querying Danbooru...[${i}]`, false, false);
+            Notice.notice(`Querying Danbooru...[${i}]`);
             await CheckPostvers();
         } else {
-            Notice.notice(`Waiting on other tasks to finish...[${i}]`, false, false);
+            Notice.notice(`Waiting on other tasks to finish...[${i}]`);
             await Utility.sleep(POST_VERSIONS_CALLBACK);
         }
         i++;
@@ -3485,7 +3630,7 @@ async function CheckPostvers() {
 
 async function CheckServerBadTweets() {
     let printer = Debug.getFunctionPrint('CheckServerBadTweets');
-    if (NTISAS.database_info && Concurrency.checkTimeout('ntisas-badver-recheck', BADVER_RECHECK_EXPIRES) && Concurrency.reserveSemaphore('badvers')) {
+    if ((NTISAS.database_info || NTISAS.bypass_tweet_database) && Concurrency.checkTimeout('ntisas-badver-recheck', BADVER_RECHECK_EXPIRES) && Concurrency.reserveSemaphore('badvers')) {
         let postver_lastid = GetPostVersionsLastID('badver');
         let url_addons = {search: {changed_tags: 'bad_twitter_id'}, only: POSTVER_FIELDS};
         let post_versions = await Danbooru.queryPageItems('post_versions', QUERY_LIMIT, {page: postver_lastid, url_addons, batches: QUERY_BATCH_NUM, reverse: true, domain: NTISAS.domain, notify: true});
@@ -3732,6 +3877,9 @@ function RenderSideMenu() {
         MAXIDHELP: RenderHelp('The artwork max on the current page.\nHover to show the time string.'),
         MINIDHELP: RenderHelp('The artwork min on the current page.\nHover to show the time string.'),
         TIMERANGEHELP: RenderHelp('The artwork time range on the current page.'),
+        LOAD_ARTIST: LOAD_ARTIST_HTML,
+        LOAD_ARTIST_HELP: RenderHelp(LOAD_ARTIST_HELP),
+        LOAD_ARTIST_DISPLAY: NTISAS.user_timeline ? "" : 'style="display: none;"',
         SIMILAR_SOURCE: SIMILAR_SOURCE_HTML,
         SIMILAR_SOURCE_HELP: RenderHelp(SIMILAR_SOURCE_HELP),
         CONFIRM_UPLOAD: CONFIRM_UPLOAD_HTML,
@@ -3748,6 +3896,9 @@ function RenderSideMenu() {
         VIEW_COUNTS_HELP: RenderHelp(VIEWS_COUNTS_HELP),
         LOCKPAGE: LOCKPAGE_HTML,
         LOCKPAGEHELP: RenderHelp(LOCKPAGE_HELP),
+        RATE_REMAINING_HELP: RenderHelp("Number of network requests available before you have to wait."),
+        RATE_MAXIMUM_HELP: RenderHelp("Number of network requests you're given initially and at every reset."),
+        RATE_RESET_HELP: RenderHelp('How long until the number of network requests available resets.'),
         ERRORMESSAGES: Network.error_messages.length,
         ERRORMESSAGESHELP: RenderHelp(ERROR_MESSAGES_HELP),
         SETTINGSHELP: SETTINGS_HELP,
@@ -3886,8 +4037,8 @@ function RenderSearchDialog(tweet_id, image_urls) {
     return `
 <div class="ntisas-search-dialog ntisas-confirm-image ntisas-selectable-results ntisas-dialog-container" data-tweet-id="${tweet_id}">
     <p><small>Selected images (blue border) will be used for the query. Click <b>Submit</b> to finish, or <b>Close</b> to exit.</small></p>
-    <div style="position: relative;">
-        ${html}
+    <div style="position: relative; display: flex; max-width: 1000px; max-height: 500px;">
+        <div>${html}</div>
         ${SELECTION_CONTROLS}
     </div>
 </div>`;
@@ -4143,23 +4294,27 @@ function InitializeSideMenu() {
 }
 
 function InitializeDatabaseLink() {
-    //Add some validation to the following, and move it out of the RenderSideMenu function
-    Storage.retrieveData('ntisas-database-info', {bypass_cache: true, database: Storage.twitterstorage}).then((database_info) => {
-        var database_html, database_help;
-        if (Utility.isHash(database_info)) {
-            NTISAS.database_info = database_info;
-            database_html = RenderDatabaseVersion(database_info);
-            database_help = RenderHelp(DATABASE_VERSION_HELP);
-        } else {
-            NTISAS.database_info = null;
-            let url = GetForumTopicLink();
-            database_html = `<a id="ntisas-install" class="ntisas-expanded-link ntisas-narrow-text" href="${url}">Install Database</a>`;
-            database_help = RenderHelp(INSTALL_DATABASE_HELP);
-            $('#ntisas-current-records').html(INSTALL_MENU_TEXT);
-        }
-        $('#ntisas-database-link').html(database_html);
-        $('#ntisas-database-help').html(database_help);
-    });
+    if (!NTISAS.bypass_tweet_database) {
+        //Add some validation to the following, and move it out of the RenderSideMenu function
+        Storage.retrieveData('ntisas-database-info', {bypass_cache: true, database: Storage.twitterstorage}).then((database_info) => {
+            var database_html, database_help;
+            if (Utility.isHash(database_info)) {
+                NTISAS.database_info = database_info;
+                database_html = RenderDatabaseVersion(database_info);
+                database_help = RenderHelp(DATABASE_VERSION_HELP);
+            } else {
+                NTISAS.database_info = null;
+                let url = GetForumTopicLink();
+                database_html = `<a id="ntisas-install" class="ntisas-expanded-link ntisas-narrow-text" href="${url}">Install Database</a>`;
+                database_help = RenderHelp(INSTALL_DATABASE_HELP);
+                $('#ntisas-current-records').html(INSTALL_MENU_TEXT);
+            }
+            $('#ntisas-database-link').html(database_html);
+            $('#ntisas-database-help').html(database_help);
+        });
+    } else {
+        $('#ntisas-database-version-row').hide();
+    }
 }
 
 function InitializeCurrentRecords() {
@@ -4194,7 +4349,7 @@ function InitializeMediaTweet(tweet_id, post_ids, tweet_dict_promise) {
     let $media_icon_container = $('<div class="ntisas-media-icon-container"><div class="ntisas-media-icon"></div></div>');
     $tweet.append($media_icon_container[0]);
     let $media_icon = $media_icon_container.children().eq(0);
-    if (post_ids !== null) {
+    if (post_ids !== null && post_ids.length > 0) {
         $media_icon.append(Utility.sprintf(MEDIA_RESULTS_ICON, 'ntisas-media-match', String(post_ids.length)));
     } else {
         $media_icon.append(Utility.sprintf(MEDIA_RESULTS_ICON, 'ntisas-media-nomatch', '·'));
@@ -4220,8 +4375,8 @@ function InitializeMediaTweet(tweet_id, post_ids, tweet_dict_promise) {
             }
             $media_icon.append(Utility.sprintf(MEDIA_COUNTER_ICON, '0'));
         }
+        $media_icon.append(MEDIA_QUERY_ICON);
     }
-    $media_icon.on(JSPLib.event.click, OpenMediaTweetMenu);
     if (NTISAS.display_tweet_views) {
         GetData('view-' + tweet_id, 'danbooru').then((views) => {
             if (views && views.value.count > 0) {
@@ -4314,13 +4469,15 @@ function InitializeSearchDialog(tweet_id, image_urls) {
         $('article', $dialog[0]).each((_, article) => {
             InitializeTwitterImage(article, image_urls, POST_PREVIEW_DIMENSION);
         });
+        let base_width = image_urls.length > 1 ? 180 : 120;
+        let render_width = Math.min(((image_urls.length + 1) * BASE_PREVIEW_WIDTH) + base_width, 1000);
         let dialog_settings = Object.assign({}, GENERAL_DIALOG_SETTINGS, {
             title: "Search Menu",
             buttons: {
                 Submit: SearchSubmit,
                 Close: CloseDialog,
             },
-            width: Math.max(BASE_DIALOG_WIDTH + BASE_PREVIEW_WIDTH * image_urls.length + 50, 350),
+            width: render_width,
         });
         $dialog.dialog(dialog_settings);
         NTISAS.search_dialog[tweet_id] = $dialog;
@@ -4358,8 +4515,8 @@ function InitializeConfirmDialog(tweet_id, similar_results, posts) {
     $dialog.dialog(dialog_settings);
     $dialog.dialog('open');
     NTISAS.confirm_dialog[tweet_id] = $dialog;
-    NTISAS.dialog_tweet[tweet_id] ??= GetTweet(tweet_id);
-    UpdateMenuResults(tweet_id, '<a class="ntisas-control-confirm ntisas-expanded-link">Confirm</a>', false);
+    NTISAS.dialog_tweet[tweet_id] ??= (NTISAS.page === 'media' ? GetMediaTweet(tweet_id) : GetTweet(tweet_id));
+    UpdateMenuResults(tweet_id, '<a class="ntisas-control-confirm ntisas-expanded-link">Confirm</a>', 'C', false, true);
 }
 
 function InitializeUploadDialog(tweet_id, screen_name, image_urls, videos) {
@@ -4440,8 +4597,14 @@ function InitializeDownloadDialog(tweet_id, screen_name, image_urls, videos) {
 }
 async function InitializePostIDsLink(tweet_id, tweet, post_ids) {
     let posts_data = await GetPosts(post_ids);
-    UpdateMenuResults(tweet_id, RenderPostIDsLink(post_ids, posts_data, 'ntisas-database-match'), false);
-    if (NTISAS.advanced_tooltips_enabled) {
+    UpdateMenuResults(tweet_id, RenderPostIDsLink(post_ids, posts_data, 'ntisas-database-match'), 'Q', false, false);
+    if (ProcessMediaPage()) {
+        let $media_results = GetMediaTweet(tweet_id).find('.ntisas-media-results');
+        $media_results.text(post_ids.length);
+        $media_results.removeClass('ntisas-media-nomatch');
+        $media_results.addClass('ntisas-media-match');
+    }
+    if (tweet && NTISAS.advanced_tooltips_enabled) {
         let $link = $('.ntisas-database-match, .ntisas-confirm-save', tweet);
         InitializeQtip($link, tweet_id, () => {
             var image_urls;
@@ -4463,19 +4626,15 @@ async function InitializePostIDsLink(tweet_id, tweet, post_ids) {
             return InitializePostsContainer(posts_data, image_urls);
         });
     }
-    if (NTISAS.page === 'media') {
-        let $media_results = GetMediaTweet(tweet_id).find('.ntisas-media-results');
-        $media_results.text(post_ids.length);
-        $media_results.css('background-color', 'green');
-    }
 }
 
 function InitializeNoMatchesLinks(tweet_id) {
-    UpdateMenuResults(tweet_id, NO_MATCH_LINK, false);
-    if (NTISAS.page === 'media') {
+    UpdateMenuResults(tweet_id, NO_MATCH_LINK, 'Q', false, false);
+    if (ProcessMediaPage()) {
         let $media_results = GetMediaTweet(tweet_id).find('.ntisas-media-results');
         $media_results.text('·');
-        $media_results.css('background-color', 'grey');
+        $media_results.removeClass('ntisas-media-match');
+        $media_results.addClass('ntisas-media-nomatch');
     }
 }
 
@@ -4890,7 +5049,7 @@ async function CheckSimilar(tweet_id, image_urls) {
     if (NTISAS.search_running.has(tweet_id)) return;
     NTISAS.search_running.add(tweet_id);
     let check_func = (NTISAS.similar_source === 'danbooru' ? CheckIQDB : CheckSauce);
-    UpdateMenuResults(tweet_id, 'loading...', true);
+    UpdateMenuResults(tweet_id, 'loading...', '...', true, false);
     let similar_results = await check_func(image_urls);
     if (similar_results.length > 0) {
         let all_results = Utility.getObjectAttributes(similar_results, 'results').flat();
@@ -5002,12 +5161,15 @@ function DownloadAllTweet($tweet) {
     NTISAS.download_running.add(tweet_id);
     $tweet.find('.ntisas-menu-download').addClass('ntisas-menu-active');
     GetMediaLinksData($tweet).then(async ({image_urls, videos}) => {
+        console.log('DownloadAllTweet-1', tweet_id, image_urls, videos);
         var media_urls;
         if (videos.some((is_video) => is_video)) {
+            console.log('DownloadAllTweet-2');
             let tweet_data = await GetTweetData(tweet_id);
+            console.log('DownloadAllTweet-3', tweet_data);
             media_urls = image_urls.map((image_url, i) => {
                 let is_video = videos[i];
-                return (is_video ? 'https://video.twimg.com/' + tweet_data[i].partial_video : image_url + ':orig');
+                return (is_video ? 'https://video.twimg.com/' + tweet_data[i].partial_video : image_url);
             });
         } else {
             media_urls = image_urls;
@@ -5209,17 +5371,21 @@ function GetTweetData(tweet_id) {
         GetData(data_key, 'danbooru').then(async (storage_data) => {
             if (!storage_data) {
                 var network_data;
-                try {
-                    network_data = await GetTweetGQL(tweet_id);
-                } catch (response) {
-                    HandleTwitterErrorResponse(response, false);
-                }
-                if (!network_data) {
+                if (!NTISAS.install_xmlhttprequest_hook) {
                     try {
-                        network_data = await GetTweetGQL_alt(tweet_id);
+                        network_data = await GetTweetGQL(tweet_id);
                     } catch (response) {
-                        HandleTwitterErrorResponse(response, true);
+                        HandleTwitterErrorResponse(response, false);
                     }
+                    if (!network_data) {
+                        try {
+                            network_data = await GetTweetGQL_alt(tweet_id);
+                        } catch (response) {
+                            HandleTwitterErrorResponse(response, true);
+                        }
+                    }
+                } else {
+                    network_data = NTISAS.API_DATA.tweets[tweet_id];
                 }
                 if (Utility.isHash(network_data)) {
                     let value = network_data.extended_entities.media.map((media) => {
@@ -5265,11 +5431,15 @@ function GetTweetsData(tweet_ids, account) {
             let query_tweet_ids = Utility.arrayDifference(unchecked_tweet_ids, storage_tweet_ids);
             if (query_tweet_ids.length) {
                 var network_data;
-                var tweet_func = (NTISAS.use_media_timeline_endpoint ? GetMediaTweetsGQL : GetTweetsGQL);
-                try {
-                    network_data = await tweet_func(query_tweet_ids, account);
-                } catch (response) {
-                    HandleTwitterErrorResponse(response, false);
+                if (!NTISAS.install_xmlhttprequest_hook) {
+                    var tweet_func = (NTISAS.use_media_timeline_endpoint ? GetMediaTweetsGQL : GetTweetsGQL);
+                    try {
+                        network_data = await tweet_func(query_tweet_ids, account);
+                    } catch (response) {
+                        HandleTwitterErrorResponse(response, false);
+                    }
+                } else {
+                    network_data = query_tweet_ids.map((tweet_id) => NTISAS.API_DATA.tweets[tweet_id]);
                 }
                 if (Utility.isArray(network_data)) {
                     let network_tweet_ids = [];
@@ -5323,16 +5493,20 @@ function GetUserRestID(account) {
         } else {
             GetData('twuser-' + account, 'danbooru').then((storage_data) => {
                 if (!storage_data) {
-                    GetUserIDGQL(account).then((twitter_data) => {
-                        if (Utility.isHash(twitter_data)) {
-                            let expires = Utility.getExpires(TWUSER_EXPIRES);
-                            let value = twitter_data.id_str;
-                            SaveData('twuser-' + account, {value, expires}, 'danbooru');
-                            p.resolve(value);
-                        } else {
-                            p.resolve(null);
-                        }
-                    });
+                    if (!NTISAS.install_xmlhttprequest_hook) {
+                        GetUserIDGQL(account).then((twitter_data) => {
+                            if (Utility.isHash(twitter_data)) {
+                                let expires = Utility.getExpires(TWUSER_EXPIRES);
+                                let value = twitter_data.id_str;
+                                SaveData('twuser-' + account, {value, expires}, 'danbooru');
+                                p.resolve(value);
+                            } else {
+                                p.resolve(null);
+                            }
+                        });
+                    } else {
+                        p.resolve(NTISAS.API_DATA.users_name[account]?.rest_id);
+                    }
                 } else {
                     p.resolve(storage_data.value);
                 }
@@ -5366,6 +5540,10 @@ function CheckGraphqlData(data, savedata) {
                     savedata[key][item.id_str] = item;
                 }
             }
+            if (data[i]?.__typename === 'User' && typeof data[i].rest_id === 'string') {
+                var id_str = data[i].rest_id;
+                savedata.users[id_str] = data[i];
+            }
             CheckGraphqlData(data[i], savedata);
         } else if (data[i] === "TimelineTimelineCursor") {
             let cursor_key = data.cursorType.toLowerCase();
@@ -5377,6 +5555,7 @@ function CheckGraphqlData(data, savedata) {
 
 function HandleTwitterErrorResponse(response, notice) {
     var message, html;
+    const printer = Debug.getFunctionPrint('HandleTwitterErrorResponse');
     if (Utility.isHash(response.responseJSON)) {
         message = JSON.stringify(response.responseJSON, null, 2);
         html = '<pre>' + message + '</pre>';
@@ -5389,7 +5568,7 @@ function HandleTwitterErrorResponse(response, notice) {
     if (notice) {
         Notice.error(`HTTP ${error_code}:<br>${html}`);
     } else {
-        console.error(`HTTP ${error_code}:\n${message}`);
+        printer.error(`HTTP ${error_code}:\n${message}`);
     }
 }
 
@@ -5708,7 +5887,7 @@ function ToggleImageSize(event) {
         }
     } catch (e) {
         Notice.error("ToggleImage: Error");
-        console.log("ToggleImage error:", e);
+        printer.error(e);
     } finally {
         event.preventDefault();
     }
@@ -5734,6 +5913,57 @@ function SideMenuSelection(event) {
 
 function SideMenuHotkeys(event) {
     $(`#ntisas-menu-selection a:nth-of-type(${event.originalEvent.key})`).click();
+}
+
+async function LoadArtist() {
+    Notice.notice("Querying Danbooru.");
+    let artist_params = {
+        search: {
+            url_matches: [`https://x.com/${NTISAS.account}`],
+        },
+        only: 'id,name',
+    };
+    if (NTISAS.user_id) {
+        artist_params.search.url_matches.push(`https://x.com/i/user/${NTISAS.user_id}`);
+    }
+    let artists = await Danbooru.query('artists', artist_params, {default_val: [], domain: NTISAS.domain});
+    if (artists.length === 0) {
+        Notice.error("No artists found.");
+        return;
+    } else if (artists.length > 1) {
+        let links = artists.map((artist) => `<a href="${NTISAS.domain}/artists/${artist.id}" target="_blank">${artist.name}</a>`);
+        Notice.error("Multiple artists found: " + links.join(', ') + "<br>Resolve this issue before continuing.");
+        return;
+    }
+    let posts = await Danbooru.queryPageItems('posts', 100, {url_addons: {tags: `status:any ${artists[0].name}`, only: POST_FIELDS}, domain: NTISAS.domain, notify: true});
+    let twitter_posts = posts.filter((post) => TWEET_REGEX.test(post.source));
+    if (twitter_posts.length === 0) {
+        Notice.notice("No posts found.", {append: true});
+        return;
+    }
+    let mapped_posts = twitter_posts.map(MapPost);
+    SavePosts(mapped_posts);
+    SavePostUsers(mapped_posts);
+    let payload = {};
+    let keylist = [];
+    for (let post of twitter_posts) {
+        let tweet_id = Utility.findAll(post.source, TWEET_REGEXG)[1];
+        let tweet_key = 'tweet-' + tweet_id;
+        payload[tweet_key] ??= [];
+        payload[tweet_key].push(post.id);
+        keylist.push(tweet_key);
+    }
+    let database_tweets = await Storage.batchRetrieveData(keylist, {database: Storage.twitterstorage});
+    for (let tweet_key in payload) {
+        if (tweet_key in database_tweets) {
+            payload[tweet_key] = Utility.arrayUnion(payload[tweet_key], database_tweets[tweet_key]);
+        }
+        let tweet_id = Utility.findAll(tweet_key, /\d+/g)[0];
+        UpdatePostIDsLink(tweet_id, payload[tweet_key]);
+    }
+    Notice.notice("Saving payload.", {append: true});
+    await Storage.twitterstorage.setItems(payload);
+    Notice.notice("Done.", {append: true});
 }
 
 function ToggleSimilarSource() {
@@ -5794,6 +6024,38 @@ function QueryTotalRecords() {
         $('#ntisas-total-records').html(length);
         Notice.notice("Finished updating record count!");
     });
+}
+
+function SingleMediaQueryIQDB(event) {
+    let $menu = $(event.target);
+    let $tweet = $menu.closest('.ntisas-media-tweet');
+    let tweet_id = $tweet.data('tweet-id');
+    let tweet_data = GetSingleImageInfo(tweet_id);
+    let image_urls = tweet_data.map((data) => 'https://pbs.twimg.com/' + data.partial_image);
+    CheckSimilar(tweet_id, image_urls);
+}
+
+function SingleMediaQueryURL(event) {
+    let $menu = $(event.target);
+    let $tweet = $menu.closest('.ntisas-media-tweet');
+    let tweet_id = $tweet.data('tweet-id');
+    if (NTISAS.search_running.has(tweet_id)) return;
+    NTISAS.search_running.add(tweet_id);
+    let screen_name = $tweet.data('screen-name');
+    UpdateMenuResults(tweet_id, 'loading...', '...', true, false);
+    CheckURL(tweet_id, screen_name).then((post_ids) => {
+        let save_ids = SaveTweetData(tweet_id, post_ids);
+        UpdatePostIDsLink(tweet_id, save_ids);
+        // eslint-disable-next-line
+        NTISAS.search_running.delete(tweet_id);
+    });
+}
+
+function SingleMediaConfirm(event) {
+    let $menu = $(event.target);
+    let $tweet = $menu.closest('.ntisas-media-tweet');
+    let tweet_id = $tweet.data('tweet-id');
+    NTISAS.confirm_dialog[tweet_id].dialog('open');
 }
 
 function OpenMediaTweetMenu(event) {
@@ -5932,7 +6194,7 @@ function SearchControl(event) {
     let {tweet_id, screen_name} = GetEventPreload(event);
     if (NTISAS.search_running.has(tweet_id)) return;
     NTISAS.search_running.add(tweet_id);
-    UpdateMenuResults(tweet_id, 'loading...', true);
+    UpdateMenuResults(tweet_id, 'loading...', '...', true, false);
     CheckURL(tweet_id, screen_name).then((post_ids) => {
         let save_ids = SaveTweetData(tweet_id, post_ids);
         UpdatePostIDsLink(tweet_id, save_ids);
@@ -6290,7 +6552,7 @@ function MarkupStreamTweet(tweet) {
         $(tweet).attr('ntisas-tweet', 'stream');
         $(tweet).attr('data-tweet-id', tweet_id);
         $(tweet).attr('data-screen-name', screen_name);
-        if (IsPageType(['main', 'likes', 'replies']) && screen_name === NTISAS.account) {
+        if (IsPageType(['main', 'likes', 'replies', 'reposts']) && screen_name === NTISAS.account) {
             $(tweet).addClass('ntisas-self-tweet');
         }
         //Not marking this with a a class since Twitter alters it
@@ -6302,6 +6564,10 @@ function MarkupStreamTweet(tweet) {
         InitializeStatusBar(tweet_status, false);
         let is_retweet = Boolean(tweet_status.innerText.match(/ reposted$/));
         $(tweet).attr('data-is-retweet', is_retweet);
+        if (NTISAS.API_DATA.tweet_to_retweet[tweet_id]) {
+            let timestamp = SnowflakeToEpoch(NTISAS.API_DATA.tweet_to_retweet[tweet_id]);
+            $(tweet_status).attr('title', new Date(timestamp).toLocaleString());
+        }
         let is_pinned = Boolean(tweet_status.innerText.match(/^Pinned/));
         $(tweet).attr('data-is-pinned', is_pinned);
         let tweet_body = main_body.children[1];
@@ -6493,8 +6759,17 @@ function RegularCheck() {
         return;
     }
 
+    if (pagetype === 'media' && NTISAS.page_match.groups.filter === undefined) {
+        pagetype = 'main'; //'video'
+    }
+
     //Process events on a page change
-    PageNavigation(pagetype);
+    if (PageNavigation(pagetype) && ProcessDisplayRate()) {
+        NTISAS.update_rate = IsPageType(STREAMING_PAGES);
+        UpdateRateLimit({disable_rate: !NTISAS.update_rate});
+    } else {
+        UpdateRateLimit({update_rate: NTISAS.update_rate})
+    }
 
     //Process events at each interval
     if (!NTISAS.colors_checked || window.location.pathname === '/i/display') {
@@ -6528,7 +6803,7 @@ function RegularCheck() {
             delete NTISAS.media_dialog_anchor[tweet_id];
         }
     }
-    if (NTISAS.media_timeline_enabled && NTISAS.page === 'media') {
+    if (ProcessMediaPage()) {
         ProcessMediaTweets();
         return;
     }
@@ -6700,7 +6975,7 @@ function ProcessMediaTweets() {
     let multi_tweet_ids = $multi_media_tweets.map((_, entry) => entry.dataset.tweetId).toArray();
     $multi_media_tweets.addClass('ntisas-media-checked');
     var tweet_dict_promise = GetTweetsData(multi_tweet_ids, NTISAS.account);
-    if (NTISAS.use_media_timeline_endpoint) {
+    if (NTISAS.use_media_timeline_endpoint && !NTISAS.install_xmlhttprequest_hook) {
         let lowest_tweet_id = String(BigIntMin(...tweet_ids.map((tweet_id) => BigInt(tweet_id))));
         //Keep the timeline handler up-to-date with the media timeline no matter what, otherwise it takes forever to catch up.
         QueueTimelineRequest(lowest_tweet_id, NTISAS.account);
@@ -6746,6 +7021,8 @@ function CollectTweetStats() {
     let min_tweet_id = null;
     $('[ntisas-tweet]:not([data-index])').get().reverse().forEach((entry) => {
         let $entry = $(entry);
+        var tweet_id_str = $entry.data('tweet-id');
+        if (typeof tweet_id_str !== 'string') return;
         let tweet_id = BigInt($entry.data('tweet-id'));
         if (tweets_collected.includes(tweet_id)) {
             return;
@@ -6785,6 +7062,8 @@ function CollectTweetStats() {
                     }
                 });
             }
+        } else if (NTISAS.page === 'reposts' && NTISAS.API_DATA.retweets.size) {
+            UpdateRanges([...NTISAS.API_DATA.retweets]);
         } else {
             UpdateRanges();
         }
@@ -6877,7 +7156,7 @@ function InitializeChangedSettings() {
     });
     let called_profile_callback = false;
     if (Menu.hasSettingChanged('display_user_id')) {
-        if (NTISAS.display_user_id && IsPageType(['main', 'media', 'likes', 'replies'])) {
+        if (NTISAS.display_user_id && IsPageType(['main', 'media', 'likes', 'replies', 'reposts'])) {
             UpdateProfileCallback();
             called_profile_callback = true;
         } else if (!NTISAS.display_user_id) {
@@ -6887,7 +7166,7 @@ function InitializeChangedSettings() {
     if (Menu.hasSettingChanged('auto_unhide_tweets_enabled') && NTISAS.auto_unhide_tweets_enabled) {
         UnhideTweets();
     }
-    if (Menu.hasSettingChanged('display_profile_views') && IsPageType(['main', 'media', 'likes', 'replies'])) {
+    if (Menu.hasSettingChanged('display_profile_views') && IsPageType(['main', 'media', 'likes', 'replies', 'reposts'])) {
         if (NTISAS.display_profile_views && !called_profile_callback) {
             UpdateProfileCallback();
         } else {
@@ -6895,7 +7174,7 @@ function InitializeChangedSettings() {
             $('.ntisas-profile-stream-view').html("");
         }
     }
-    if (Menu.hasSettingChanged('self_tweet_highlights') && IsPageType(['main', 'likes', 'replies'])) {
+    if (Menu.hasSettingChanged('self_tweet_highlights') && IsPageType(['main', 'likes', 'replies', 'reposts'])) {
         if (NTISAS.self_tweet_highlights) {
             $('[role=main]').addClass('ntisas-self-tweet-highlights');
         } else {
@@ -6916,6 +7195,10 @@ function InitializeChangedSettings() {
     if (Menu.hasSettingChanged('display_tweet_statistics') && NTISAS.display_tweet_statistics && !IsPageType(['tweet', 'web_tweet', 'other'])) {
         CollectTweetStats();
     }
+    if (Menu.hasSettingChanged('display_rate_limit') && NTISAS.display_rate_limit && !IsPageType(['tweet', 'web_tweet', 'other'])) {
+        NTISAS.update_rate = ProcessDisplayRate() && IsPageType(STREAMING_PAGES);
+        UpdateRateLimit({update_rate: NTISAS.update_rate, disable_rate: !NTISAS.update_rate});
+    }
     if (Menu.hasSettingChanged('lock_page_enabled')) {
         if (NTISAS.lock_page_enabled && NTISAS.page_locked) {
             $(window).on('beforeunload.ntisas.lock_page', () => "");
@@ -6935,11 +7218,23 @@ function InitializeChangedSettings() {
             entry.href = NTISAS.domain + entry.pathname + entry.search;
         });
     }
+    if (Menu.hasSettingChanged('bypass_tweet_database')) {
+        if (NTISAS.bypass_tweet_database) {
+            CheckPostvers();
+        } else {
+            Storage.removeLocalData('ntisas-postver-lastid');
+            Storage.removeLocalData('ntisas-badver-lastid');
+        }
+        InitializeDatabaseLink();
+    }
     if (Menu.hasSettingChanged('SauceNAO_API_key')) {
         SetSauceAPIKey();
     }
     if (Menu.hasSettingChanged('use_alternate_tweets_API')) {
-        Notice.notice("Changing the API endpoint requires a page refresh.", true);
+        Notice.notice("Changing the API endpoint requires a page refresh.", {permanent: true, append: true});
+    }
+    if (Menu.hasSettingChanged('install_xmlhttprequest_hook')) {
+        Notice.notice("Installing the XMLHttpRequest hook requires a page refresh.", {permanent: true, append: true});
     }
     InitializeSideMenu();
 }
@@ -6969,6 +7264,10 @@ function ResetSettingsMenu() {
     if (NTISAS.opened_menu) {
         $('#ntisas-resetall').click();
     }
+}
+
+function ProcessDisplayRate() {
+    return NTISAS.display_rate_limit && NTISAS.install_xmlhttprequest_hook;
 }
 
 function SetQueryDomain() {
@@ -7050,12 +7349,14 @@ function RenderSettingsMenu() {
     $('#ntisas-display-settings').append(Menu.renderCheckbox('display_image_number'));
     $('#ntisas-display-settings').append(Menu.renderCheckbox('display_tweet_statistics'));
     $('#ntisas-display-settings').append(Menu.renderCheckbox('display_available_sauce'));
+    $('#ntisas-display-settings').append(Menu.renderCheckbox('display_rate_limit'));
     $('#ntisas-display-settings').append(Menu.renderCheckbox('display_network_errors'));
     $('#ntisas-function-settings').append(Menu.renderCheckbox('media_timeline_enabled'));
     $('#ntisas-function-settings').append(Menu.renderCheckbox('advanced_tooltips_enabled'));
     $('#ntisas-function-settings').append(Menu.renderCheckbox('image_popout_enabled'));
     $('#ntisas-function-settings').append(Menu.renderCheckbox('auto_unhide_tweets_enabled'));
     $('#ntisas-function-settings').append(Menu.renderCheckbox('lock_page_enabled'));
+    $('#ntisas-function-settings').append(Menu.renderCheckbox('install_xmlhttprequest_hook'));
     $("#ntisas-query-message").append(Menu.renderExpandable("Additional setting details", QUERY_SETTINGS_DETAILS));
     $('#ntisas-query-settings').append(Menu.renderInputSelectors('IQDB_settings', 'checkbox'));
     $('#ntisas-query-settings').append(Menu.renderInputSelectors('sauce_settings', 'checkbox'));
@@ -7068,6 +7369,7 @@ function RenderSettingsMenu() {
     $('#ntisas-network-settings').append(Menu.renderInputSelectors('query_subdomain', 'radio'));
     $('#ntisas-network-settings').append(Menu.renderCheckbox('use_alternate_tweets_API'));
     $('#ntisas-download-settings').append(Menu.renderTextinput('filename_prefix_format', 80));
+    $('#ntisas-database-controls').append(Menu.renderCheckbox('bypass_tweet_database'));
     $('#ntisas-database-controls').append(IMPORT_FILE_INPUT);
     $('#ntisas-database-controls').append(Menu.renderLinkclick('import_data', true));
     $('#ntisas-database-controls').append(Menu.renderInputSelectors('export_types', 'checkbox', true));
@@ -7106,8 +7408,8 @@ function RenderSettingsMenu() {
 //Main function
 
 async function Main() {
-    let guest_token = Utility.readCookie('gt');
-    if (guest_token) return;
+    let user_token = Utility.readCookie('ct0');
+    if (!user_token) return;
     Network.jQuerySetup();
     jQuery.ajaxSetup({timeout: Utility.one_second * 10});
     Load.preloadScript({
@@ -7127,6 +7429,10 @@ async function Main() {
     $(document).on(JSPLib.event.click, '.ntisas-download-media.ntisas-active', DownloadLink);
     $(document).on(JSPLib.event.click, '.ntisas-manual-add', ManualAdd);
     $(document).on(JSPLib.event.click, '.ntisas-help-info', HelpInfo);
+    $(document).on(JSPLib.event.click, '.ntisas-preview-menu', OpenMediaTweetMenu);
+    $(document).on(JSPLib.event.click, '.ntisas-preview-query', SingleMediaQueryIQDB);
+    $(document).on(JSPLib.event.contextmenu, '.ntisas-preview-query', SingleMediaQueryURL);
+    $(document).on(JSPLib.event.click, '.ntisas-preview-confirm', SingleMediaConfirm);
     $(document).on(JSPLib.event.click, '.ntisas-image-container a', SelectPreview);
     $(document).on(JSPLib.event.click, '.ntisas-select-controls a', SelectControls);
     $(document).on(JSPLib.event.click, '.ntisas-metric', SelectMetric);
@@ -7161,7 +7467,7 @@ JSPLib.default_data = PROGRAM_DEFAULT_VALUES;
 JSPLib.reset_data = PROGRAM_RESET_KEYS;
 JSPLib.settings_config = SETTINGS_CONFIG;
 
-Debug.mode = true;
+Debug.mode = false;
 Debug.level = Debug.INFO;
 
 Menu.settings_callback = RemoteSettingsCallback;
@@ -7178,10 +7484,101 @@ Network.wait_interval = Utility.one_second;
 Danbooru.max_read_requests = 5;
 Danbooru.down = false;
 
-Load.exportData({other_data: {jQuery, SAVED_STORAGE_REQUESTS, SAVED_NETWORK_REQUESTS, PAGE_REGEXES}, read_list: ['page']});
-Load.exportFuncs({debug_list: [GetData, SaveData, MarkupMainTweet, MarkupStreamTweet, BigIntMax, BigIntMin], always_list: [GetImageLinks, GetImageData]});
-
 /****Execution start****/
+
+(function () {
+    let settings = Storage.getLocalData(`${JSPLib.shortcut}-user-settings`, {default_val: {}});
+    let install_hook = settings.install_xmlhttprequest_hook;
+    if (!install_hook) return;
+
+    const API_DATA = NTISAS.API_DATA = {tweets: {}, users_id: {}, users_name: {}, retweets: new Set(), retweet_to_tweet: {}, tweet_to_retweet: {}, raw_data: []};
+    const GRAPHQL_ENDPOINTS = new Set(['HomeTimeline', 'UserOriginalsTimeline', 'UserRepostsTimeline', 'TweetResultByRestId', 'UserPhotoTimeline', 'SearchTimeline', 'TweetDetail', 'ListLatestTweetsTimeline']);
+
+    function _retweetCheck(data) {
+
+    };
+
+    function _processTwitterData(data) {
+        let checked_data = CheckGraphqlData(data);
+        const printer = Debug.getFunctionPrint('TweetUserData');
+        printer.logLevel(checked_data, Debug.DEBUG);
+        for (let type in checked_data) {
+            for (let key in checked_data[type]) {
+                let item = checked_data[type][key];
+                switch(type) {
+                    case 'tweets':
+                        API_DATA.tweets[key] = item;
+                        if ('retweeted_status_result' in item) {
+                            API_DATA.retweets.add(key);
+                            API_DATA.retweet_to_tweet[key] = item.retweeted_status_result.result.rest_id;
+                            API_DATA.tweet_to_retweet[item.retweeted_status_result.result.rest_id] = key;
+                        }
+                        break;
+                    case 'users':
+                        API_DATA.users_id[key] = item;
+                        try {
+                            API_DATA.users_name[item.core.screen_name] = item;
+                        } catch (error) {
+                            printer.log(error, type, key, item);
+                        }
+                        //falls through
+                    default:
+                        //do nothing
+                }
+            }
+        }
+    }
+
+    function _tweetUserData(xhr, data) {
+        if (!xhr.responseURL.startsWith('https://x.com/i/api/graphql/')) return;
+        let match = /https:\/\/x\.com\/i\/api\/graphql\/[\w-]+\/(\w+)/.exec(xhr.responseURL);
+        if (!GRAPHQL_ENDPOINTS.has(match[1])) return;
+        const printer = Debug.getFunctionPrint('TweetUserData');
+        API_DATA.raw_data.push(data);
+        //Process in a try block in case there are errors
+        try {
+            _processTwitterData(data);
+        } catch (error) {
+            printer.error("Error processing data", error, data);
+        }
+        NTISAS.rate_remaining = xhr.getResponseHeader('x-rate-limit-remaining');
+        NTISAS.rate_maximum = xhr.getResponseHeader('x-rate-limit-limit');
+        NTISAS.rate_reset = xhr.getResponseHeader('x-rate-limit-reset');
+        printer.logLevel(xhr.responseURL, {remaining: NTISAS.rate_remaining, maximum: NTISAS.rate_maximum, reset: NTISAS.rate_reset, xhr, data}, Debug.DEBUG);
+    }
+
+    function _dataCallback(xhr, funcs) {
+        if (xhr.responseType === '' || xhr.responseType === 'text') {
+            let data = xhr.responseText;
+            //It varies whether data comes in as a string or JSON
+            if (typeof data === 'string' && data.length > 0) {
+                //Some requests like POST requests have an empty string for the response
+                try {
+                    data = JSON.parse(data);
+                } catch(e) {
+                    //Swallow
+                }
+            }
+            funcs.forEach((func) => {
+                func(xhr, data);
+            });
+        }
+    };
+
+    const builtinXhrFn = JSPLib._window.XMLHttpRequest;
+    JSPLib._window.XMLHttpRequest = function(...xs) {
+        //Was this called with the new operator?
+        let xhr = new.target === undefined
+            ? Reflect.apply(builtinXhrFn, this, xs)
+            : Reflect.construct(builtinXhrFn, xs, builtinXhrFn);
+        //Add data hook to XHR load event
+        xhr.addEventListener('load', () => {_dataCallback(xhr, [_tweetUserData]);});
+        return xhr;
+    };
+})();
+
+Load.exportData({other_data: {jQuery, SAVED_STORAGE_REQUESTS, SAVED_NETWORK_REQUESTS, PAGE_REGEXES}, read_list: ['page', 'API_DATA']});
+Load.exportFuncs({debug_list: [GetData, SaveData, MarkupMainTweet, MarkupStreamTweet, BigIntMax, BigIntMin], always_list: [GetImageLinks, GetImageData]});
 
 Load.programInitialize(Main, {required_selectors: LOAD_REQUIRED_SELECTORS, max_retries: 100, timer_interval: 500, load_when_hidden: false});
 
