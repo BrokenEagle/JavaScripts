@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         New Twitter Image Searches and Stuff
 // @namespace    https://github.com/BrokenEagle/JavaScripts
-// @version      12.6
+// @version      12.6.A.1
 // @description  Searches Danbooru database for tweet IDs, adds image search links.
 // @source       https://danbooru.donmai.us/users/23799
 // @author       BrokenEagle
 // @match        https://x.com/*
-// @downloadURL  https://raw.githubusercontent.com/BrokenEagle/JavaScripts/master/New_Twitter_Image_Searches_and_Stuff.user.js
-// @updateURL    https://raw.githubusercontent.com/BrokenEagle/JavaScripts/master/New_Twitter_Image_Searches_and_Stuff.user.js
+// @downloadURL  https://raw.githubusercontent.com/BrokenEagle/JavaScripts/ntisas-x-ui-patch/New_Twitter_Image_Searches_and_Stuff.user.js
+// @updateURL    https://raw.githubusercontent.com/BrokenEagle/JavaScripts/ntisas-x-ui-patch/New_Twitter_Image_Searches_and_Stuff.user.js
 // @require      https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js
 // @require      https://cdnjs.cloudflare.com/ajax/libs/jqueryui/1.14.1/jquery-ui.min.js
 // @require      https://cdn.jsdelivr.net/npm/jquery-hotkeys@0.2.2/jquery-hotkeys.min.js
@@ -652,6 +652,56 @@ const PROGRAM_CSS = Template.normalizeCSS()`
     font-weight: bold;
     min-width: 250px;
     font-family: ${FONT_FAMILY};
+}
+.ntisas-x-post[ntisas-tweet] {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    grid-column: 1 / -1;
+    box-sizing: border-box;
+    margin: 0.35em 0;
+}
+/* The new article spans the text column already. Keep the native fonts and
+   4em header, but don't pull the controls left underneath the avatar. */
+.ntisas-x-post[ntisas-tweet] .ntisas-tweet-controls {
+    margin: 0;
+    box-sizing: border-box;
+    max-width: 100%;
+    height: auto;
+    min-height: 2.75em;
+}
+.ntisas-x-post[ntisas-tweet] .ntisas-tweet-header {
+    box-sizing: border-box;
+    flex-shrink: 0;
+}
+.ntisas-x-post[ntisas-tweet] .ntisas-link-menu {
+    min-width: 0;
+    flex-wrap: wrap;
+    row-gap: 2px;
+}
+/* Grow from the label size up to the original 12.6 control widths.
+   Wrap only when the labels themselves cannot fit. */
+.ntisas-x-post[ntisas-tweet] .ntisas-query-button {
+    box-sizing: border-box;
+    flex: 1 0 auto;
+    width: auto;
+    min-width: max-content;
+    max-width: 5.5em;
+    white-space: nowrap;
+}
+.ntisas-x-post[ntisas-tweet] .ntisas-menu-results {
+    flex-grow: 2;
+    max-width: 9.5em;
+}
+.ntisas-x-post[ntisas-tweet] .ntisas-menu-help {
+    max-width: 2em;
+}
+.ntisas-x-post[ntisas-tweet] .ntisas-query-button .ntisas-expanded-link {
+    padding: 4px;
+    margin: -4px;
+}
+.ntisas-x-post .ntisas-tweet-controls a {
+    cursor: pointer;
 }
 /**Media tweet**/
 .ntisas-media-tweet .ntisas-media-icon-container {
@@ -3123,6 +3173,16 @@ function GetDialogPreload(event) {
 }
 
 function GetTweetStat(tweet, types) {
+    if (tweet.classList.contains('ntisas-x-post')) {
+        const article = tweet.closest('article');
+        for (const type of types) {
+            const action = article?.querySelector('[data-engagement-action="' + type + '"]');
+            const text = action?.getAttribute('aria-label') || action?.textContent || '';
+            const match = text.match(/\d+(?:,\d{3})*/);
+            if (match) return Number(match[0].replace(/,/g, ''));
+        }
+        return 0;
+    }
     for (let i = 0; i < types.length; i++) {
         let label = $(`[data-testid=${types[i]}]`, tweet).attr('aria-label');
         let match = label && label.match(/\d+/);
@@ -4575,7 +4635,7 @@ function InitializeImageTweets($image_tweets) {
     if(IsPageType(STREAMING_PAGES)) {
         $process_tweets = $image_tweets;
     } else if(IsTweetPage()) {
-        $process_tweets = $image_tweets.filter(`[data-tweet-id=${NTISAS.tweet_id}]`);
+        $process_tweets = $image_tweets.filter(`[data-tweet-id=${NTISAS.tweet_id}],.ntisas-x-post[data-ntisas-quote-of="${NTISAS.tweet_id}"]`);
     } else {
         $process_tweets = [];
     }
@@ -6651,13 +6711,291 @@ function ProcessTweetImages() {
     }
 }
 
+// NTISAS 12.6 — X article layout test. Inserted inside the NTISAS closure.
+// The original markup routines still handle data-testid="tweet" articles.
+// Build a small NTISAS-owned subtree for the newer layout instead of changing
+// X's links, images, data attributes, or React-managed controls.
+const XArticleLayout = (() => {
+    const articleSelector = 'main li[data-key] div[data-navigation-stop] > article';
+    const actionSelector = ['reply', 'retweet', 'like', 'bookmark', 'share']
+        .map(name => '[data-engagement-action="' + name + '"]').join(',');
+    const quoteSelector = 'blockquote,[role="blockquote"],[data-testid="quoteTweet"],[data-engagement-action="quote"]';
+    const excluded = quoteSelector + ',[data-testid="card.wrapper"],.ntisas-x-post';
+    const active = new Map();
+
+    function owned(article, selector) {
+        return Array.from(article.querySelectorAll(selector)).filter(element =>
+            element.closest('article') === article && !element.closest(excluded));
+    }
+
+    function status(anchor) {
+        if (!anchor) return null;
+        let url;
+        try {
+            url = new URL(anchor.getAttribute('href'), 'https://x.com/');
+        } catch {
+            return null;
+        }
+        if (!/^https?:$/.test(url.protocol) || !/^(?:www\.|mobile\.)?(?:x|twitter)\.com$/i.test(url.hostname)) return null;
+        const match = /^\/(i\/web|[a-z0-9_]{1,15})\/status\/(\d{1,20})(?:\/(photo|video)\/(\d+)|\/analytics)?\/?$/i.exec(url.pathname);
+        if (!match) return null;
+        return {
+            id: match[2], handle: /^i(?:\/web)?$/i.test(match[1]) ? null : match[1],
+            media: !!match[3] || !!anchor.querySelector('img,video'),
+            order: match[4] ? Number(match[4]) : 0
+        };
+    }
+
+    function readImage(element) {
+        const video = element.localName === 'video';
+        const sources = video ? [element.poster] : [element.src, element.currentSrc];
+        for (const source of sources) {
+            if (!source || !source.startsWith('https://pbs.twimg.com/')) continue;
+            const url = new URL(source);
+            if (!/^\/(?:media|tweet_video_thumb|ext_tw_video_thumb|amplify_video_thumb)\//.test(url.pathname)) continue;
+            const format = url.searchParams.get('format');
+            const base = url.origin + url.pathname;
+            const info = GetImageURLInfo(source) || GetImageURLInfo(base) ||
+                (format && GetImageURLInfo(base + '?format=' + format));
+            if (!info || !/^[\w-]+$/.test(info.key)) continue;
+            return {info, type: video || info.path !== 'media' ? 'video' : 'image'};
+        }
+        return null;
+    }
+
+    function profileHandle(article, quoted = false) {
+        // Some links use /i/status/ID instead of including the author's handle.
+        // Only trust a profile link that contains its own @handle or avatar.
+        const profiles = quoted ? article.querySelectorAll('a[href^="/"]') : owned(article, 'a[href^="/"]');
+        for (const link of profiles) {
+            const match = /^\/([a-z0-9_]{1,15})\/?$/i.exec(link.getAttribute('href'));
+            if (!match || /^(home|explore|notifications|i|messages|search|settings)$/i.test(match[1])) continue;
+            if (link.querySelector('img[src*="pbs.twimg.com/profile_images/"]') ||
+                link.textContent.trim().toLowerCase() === '@' + match[1].toLowerCase()) return match[1];
+        }
+        return null;
+    }
+
+    // A text-only post may show the media of one quoted status. Never mix IDs.
+    function quotedMedia(article, outerId) {
+        const items = [];
+        const seen = new Set();
+        let id, handle;
+        for (const element of article.querySelectorAll('img,video[poster]')) {
+            if (element.closest('[data-testid="card.wrapper"],.ntisas-x-post')) continue;
+            const entry = readImage(element);
+            if (!entry) continue;
+            const anchor = element.closest('a[href]');
+            const link = status(anchor);
+            if (anchor && !link) continue;
+            const card = element.closest(quoteSelector) || element.closest('[role="link"],article');
+            const embedded = card && card !== article && article.contains(card);
+            if (!embedded && (!link || link.id === outerId || !link.media)) continue;
+            // Some quote cards link only the header, leaving the photo unlinked.
+            const links = embedded ? Array.from(card.querySelectorAll('a[href*="/status/"]'), status).filter(Boolean) : [];
+            if (link) links.push(link);
+            if (!links.length) continue;
+            id = id || links[0].id;
+            handle = handle || links.find(ref => ref.handle)?.handle || (embedded && profileHandle(card, true));
+            if (id === outerId || links.some(ref => ref.id !== id ||
+                    (ref.handle && ref.handle.toLowerCase() !== handle.toLowerCase()))) return null;
+            const key = entry.info.path + '/' + entry.info.key;
+            if (!seen.has(key)) items.push({...entry, element, order: link?.order || 0});
+            seen.add(key);
+        }
+        return id && handle && items.length ? {id, handle, items} : null;
+    }
+
+    function describe(article, detail) {
+        let anchors = owned(article, 'a[href*="/status/"]');
+        // X can put the quote's link between the unlinked main video and
+        // the nested player. Ignore it when identifying the main post and its media.
+        const quotedPlayer = article.querySelector(':scope article video');
+        if (quotedPlayer) {
+            const player = owned(article, 'video[poster]').find(v => !v.closest('a[href]'));
+            const before = (a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+            if (player && before(player, quotedPlayer)) {
+                anchors = anchors.filter(a => before(a, player) || before(quotedPlayer, a));
+            }
+        }
+        const links = anchors.map(status).filter(Boolean);
+        const permalink = links.find(link => !link.media);
+        // A photo link can precede a quoted permalink, with or without /photo/N.
+        // Keep its ID and collect only media belonging to that status.
+        let id = links[0]?.id;
+        // If X omits the outer link, only accept a detail row keyed to this post.
+        if (detail && id !== String(NTISAS.tweet_id)) {
+            const key = article.closest('li[data-key]').dataset.key;
+            if (key.split(/[^0-9]+/).includes(String(NTISAS.tweet_id))) id = String(NTISAS.tweet_id);
+        }
+        if (!id || (detail && id !== String(NTISAS.tweet_id))) return null;
+        const owner = links.find(link => link.id === id && link.handle);
+        const handle = owner?.handle || (detail && NTISAS.screen_name !== 'i' && NTISAS.screen_name) || profileHandle(article);
+        if (!handle || !/^[\w]{1,15}$/.test(handle)) return null;
+
+        const items = [];
+        const seen = new Set();
+        for (const element of owned(article, 'img,video[poster]')) {
+            const entry = readImage(element);
+            if (!entry) continue;
+            const anchor = element.closest('a[href]');
+            const link = status(anchor);
+            if (link && link.id !== id) continue;
+            if (!link) {
+                if (anchor || !permalink || links.some(other => other.id !== id)) continue;
+                if (!element.closest('[data-engagement-action="media"]') && entry.type !== 'video') continue;
+            }
+            const key = entry.info.path + '/' + entry.info.key;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            items.push({...entry, element, order: link ? link.order : 0});
+        }
+        const post = items.length ? {id, handle, items} : quotedMedia(article, id);
+        if (!post) return null;
+        if (post.items.every(item => item.order)) post.items.sort((a, b) => a.order - b.order);
+        const mode = detail ? 'main' : 'stream';
+        const signature = JSON.stringify([id, post.id, post.handle, mode, post.items.map(item =>
+            [item.type, item.info.path, item.info.key, item.info.ext])]);
+        return {...post, mode, signature, quoteOf: post.id !== id ? id : null};
+    }
+
+    function actionRow(article, items) {
+        const actions = owned(article, actionSelector);
+        if (actions.length < 2) return null;
+        let row = actions[0].parentElement;
+        while (row && row !== article && !actions.every(node => row.contains(node))) row = row.parentElement;
+        if (!row || row === article || row.closest('a,button') || items.some(item => row.contains(item.element))) return null;
+        // Don't insert a wide menu as one more button inside a horizontal bar.
+        while (row.parentElement !== article) {
+            const parent = row.parentElement;
+            const css = getComputedStyle(parent);
+            if (!css.display.includes('flex') || !css.flexDirection.startsWith('row')) break;
+            if (items.some(item => parent.contains(item.element))) return null;
+            row = parent;
+        }
+        return row;
+    }
+
+    // Bind at the menu so React cannot treat a toolbar click as a post click.
+    // These are NTISAS's own callbacks, including its confirmations.
+    function bindMenu(host) {
+        const clicks = {
+            '.ntisas-tweet-header a': ToggleSideMenu,
+            '.ntisas-control-search': SearchMenu,
+            '.ntisas-control-confirm': ConfirmControl,
+            '.ntisas-control-upload': UploadMenu,
+            '.ntisas-control-download': DownloadMenu,
+            '.ntisas-manual-add': ManualAdd,
+            '.ntisas-help-info': HelpInfo
+        };
+        for (const [selector, callback] of Object.entries(clicks)) {
+            $(host).on(JSPLib.event.click, selector, callback);
+        }
+        $(host).on(JSPLib.event.contextmenu, '.ntisas-control-search', SearchControl)
+            .on(JSPLib.event.contextmenu, '.ntisas-control-download', DownloadControl)
+            .on('click contextmenu', event => event.stopPropagation());
+    }
+
+    function createHost(post) {
+        const host = document.createElement('div');
+        host.className = 'ntisas-x-post';
+        host.setAttribute('ntisas-tweet', post.mode);
+        host.dataset.tweetId = post.id;
+        host.dataset.screenName = post.handle;
+        if (post.quoteOf) {
+            host.dataset.ntisasQuoteOf = post.quoteOf;
+            host.title = 'Quoted post by @' + post.handle;
+        }
+        // Preserve decimal IDs even when jQuery could coerce a numeric string.
+        $(host).data('tweet-id', post.id).data('screen-name', post.handle);
+        if (post.handle.toLowerCase() === String(NTISAS.account).toLowerCase()) host.classList.add('ntisas-self-tweet');
+        // GetImageLinks and GetMediaLinksData read these attributes and $.data.
+        // Use metadata only. No cloned images, new downloads or rewritten links.
+        const metadata = document.createElement('div');
+        metadata.hidden = true;
+        post.items.forEach(({info, type}, index) => {
+            const group = document.createElement('span');
+            group.className = 'ntisas-tweet-' + type;
+            group.setAttribute('ntisas-media-type', type);
+            const data = document.createElement('span');
+            data.setAttribute('ntisas-image', String(index + 1));
+            $(data).data({...info});
+            group.append(data);
+            metadata.append(group);
+        });
+        host.append(metadata);
+        $(host).append(STATUS_MARKER);
+        const footer = document.createElement('div');
+        footer.className = 'ntisas-footer-section';
+        host.append(footer);
+        host.ntisasDeferred = CreateStatusPromise();
+        host.ntisasDeferred.resolve(null);
+        bindMenu(host);
+        return host;
+    }
+
+    function remove(article) {
+        const previous = active.get(article);
+        if (!previous) return;
+        if (NTISAS.intersection_observer) NTISAS.intersection_observer.unobserve(previous.host);
+        if (NTISAS.seen_observer) NTISAS.seen_observer.unobserve(previous.host);
+        $(previous.host).remove();
+        active.delete(article);
+    }
+
+    function scan() {
+        const detail = IsTweetPage();
+        const fresh = [];
+        const candidates = new Set();
+        if (detail || (NTISAS.page !== 'media' && IsPageType(STREAMING_PAGES))) {
+            for (const article of document.querySelectorAll(articleSelector)) {
+                if (article.matches('[data-testid="tweet"],[ntisas-tweet]') || article.parentElement.closest('article,[ntisas-tweet]')) continue;
+                candidates.add(article);
+            }
+        }
+        for (const article of active.keys()) {
+            if (!candidates.has(article)) remove(article);
+        }
+        for (const article of candidates) {
+            try {
+                const post = describe(article, detail);
+                const previous = active.get(article);
+                if (!post) {
+                    remove(article);
+                    continue;
+                }
+                const same = previous && previous.signature === post.signature &&
+                    article.contains(previous.host) && previous.host.querySelector('.ntisas-tweet-controls');
+                if (!same) remove(article);
+                const host = same ? previous.host : createHost(post);
+                const row = actionRow(article, post.items);
+                if (row) {
+                    if (row.nextElementSibling !== host) row.after(host);
+                } else if (host.parentElement !== article) {
+                    article.append(host);
+                }
+                if (!same) {
+                    active.set(article, {host, signature: post.signature});
+                    fresh.push(host);
+                }
+            } catch (error) {
+                remove(article);
+                console.warn('[NTISAS X layout] Skipped a post.', error.name);
+            }
+        }
+        return fresh;
+    }
+    return {scan};
+})();
+
 function ProcessNewTweets() {
     let printer = Debug.getFunctionPrint('ProcessNewTweets');
     //Use the article HTML element as a landmark for locating tweets
     let $tweet_articles = $('div[data-testid=primaryColumn] div:not([ntisas-tweet]) > div > article[data-testid=tweet]');
     //Get the highest delineation point between tweets that Twitter doesn't alter through events
     let $tweets = $tweet_articles.map((_, entry) => entry.parentElement.parentElement);
-    if ($tweets.length === 0) {
+    const xPosts = XArticleLayout.scan();
+    if (!$tweets.length && !xPosts.length) {
         return false;
     }
     NTISAS.uniqueid = Utility.getUniqueID();
@@ -6679,6 +7017,7 @@ function ProcessNewTweets() {
     if (IsTweetPage() && main_tweets.length > 0) {
         MarkupMainTweet(main_tweets[0]);
     }
+    if (xPosts.length) $tweets = $tweets.add(xPosts);
     let $image_tweets = $tweets.filter((_, entry) => $('[ntisas-media-type=image], [ntisas-media-type=video], [ntisas-media-type=deferred]', entry).length);
     printer.log(`[${NTISAS.uniqueid}]`, "New:", $tweets.length, "Image:", $image_tweets.length);
     //Initialize tweets with images
@@ -6777,7 +7116,7 @@ function CollectTweetStats() {
     let are_new = false;
     let tweets_collected = Utility.getObjectAttributes(NTISAS.tweet_stats, 'tweet_id');
     let min_tweet_id = null;
-    $('[ntisas-tweet]:not([data-index])').get().reverse().forEach((entry) => {
+    $('[ntisas-tweet]:not([data-index]):not([data-ntisas-quote-of])').get().reverse().forEach((entry) => {
         let $entry = $(entry);
         let tweet_id = BigInt($entry.data('tweet-id'));
         if (tweets_collected.includes(tweet_id)) {
